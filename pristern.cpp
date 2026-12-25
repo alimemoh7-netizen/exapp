@@ -1,4 +1,4 @@
-// Pristern 2.2 : مفسر صغير بأسلوب Python
+// Pristern 2.4 : مفسر صغير بأسلوب Python
 //   let x = 5          ptprint("x =", x)
 //   if (x > 3):        else:          while (x > 0):
 //   for (let i = 0, i < 5, i++):
@@ -61,6 +61,7 @@ struct Value {
     }
     bool truth() const { return asReal() != 0; }
     string show(int depth = 0) const {
+        if (type == OBJECT && !text.empty() && text[0] == '@') return "<" + text.substr(1) + ">";
         if (type == OBJECT) return "<" + text + " object>";   // text = اسم الصنف
         if (type == DICT) {
             if (depth > 20) return "{...}";
@@ -247,6 +248,7 @@ vector<Line> loadLines(istream& file, const string& module) {
     vector<Line> lines;
     string text;
     while (getline(file, text)) {
+        if (lines.empty() && text.compare(0, 3, "\xEF\xBB\xBF") == 0) text.erase(0, 3);
         Line l;
         static_cast<string&>(l) = text;
         l.number = (int)lines.size() + 1;
@@ -796,6 +798,8 @@ Value returned;
 
 Value evaluate(const E& e);
 Signal run(const Block& block);
+void send(const vector<string>& fields);
+
 Value builtin(const string& name, const vector<Value>& a) {
     if (name == "install" || name == "installed") {
         namespace fs = std::filesystem;
@@ -823,7 +827,11 @@ Value builtin(const string& name, const vector<Value>& a) {
     if (name == "input") {
         if (!a.empty()) cout << a[0].show() << flush;
         string answer;
-        if (!getline(cin, answer)) throw runtime_error("no input");
+        do {
+            if (!getline(cin, answer)) throw runtime_error("no input");
+            if (answer.size() > 2 && answer[0] == '\x1e' && answer[1] == 'I')
+                send({"ack", answer.substr(3)});
+        } while (!answer.empty() && answer[0] == '\x1e');
         if (!answer.empty() && answer.back() == '\r') answer.pop_back();
         return Value(answer);
     }
@@ -1297,6 +1305,169 @@ bool native(const string& name, const vector<Value>& a, Value& result) {
     return true;
 }
 
+// ---------- النوافذ: المفسر يرسل أوامر و PristernIDLE يرسمها ----------
+// كل أمر سطر يبدأ بالرمز 0x1E وحقوله مفصولة بمسافة جدولة
+struct Widget { string kind, text; };
+map<int, Widget> widgets;
+map<string, string> callbacks;             // الحدث -> اسم الدالة
+set<string> guiModules;                    // tkinter أو game
+int nextWidget = 0;
+
+string escapeField(const string& s) {
+    string r;
+    for (char c : s) {
+        if (c == '\\') r += "\\\\";
+        else if (c == '\n') r += "\\n";
+        else if (c == '\t') r += "\\t";
+        else if (c != '\r' && c != '\x1e') r += c;
+    }
+    return r;
+}
+
+void send(const vector<string>& fields) {
+    cout << '\x1e';
+    for (size_t k = 0; k < fields.size(); k++) cout << (k ? "\t" : "") << escapeField(fields[k]);
+    cout << endl;
+}
+
+int newWidget(const string& kind, const string& text) {
+    if (widgets.size() >= 500) throw runtime_error("too many widgets");
+    widgets[++nextWidget] = Widget{kind, text};
+    return nextWidget;
+}
+
+Value handle(int id) {
+    Value v = Value::Dict();
+    v.type = Value::OBJECT;
+    v.text = "@" + widgets[id].kind;
+    v.number = id;
+    return v;
+}
+
+string callbackName(const Value& f, size_t params) {
+    if (f.type != Value::OBJECT || f.text.compare(0, 4, "@fn:") != 0)
+        throw runtime_error("pass a function name without ( )");
+    string name = f.text.substr(4);
+    S s = functions[name];
+    if (params < s->params.size() - s->defaults.size() || params > s->params.size())
+        throw runtime_error("the function " + name + " must take " + to_string(params) + " values");
+    return name;
+}
+
+bool guiCreate(const string& name, const vector<Value>& a, Value& result) {
+    auto need = [&](size_t count) {
+        if (a.size() != count) throw runtime_error("wrong number of arguments for " + name);
+    };
+    if (guiModules.count("tkinter") && name == "Window") {
+        need(1);
+        int id = newWidget("Window", a[0].show());
+        send({"win", to_string(id), a[0].show()});
+        result = handle(id);
+    } else if (guiModules.count("tkinter") && (name == "Label" || name == "Button" || name == "Entry")) {
+        need(name == "Entry" ? 1 : name == "Label" ? 2 : 3);
+        if (a[0].type != Value::OBJECT || a[0].text != "@Window")
+            throw runtime_error(name + " needs a window first: " + name + "(win, ...)");
+        string text = name == "Entry" ? "" : a[1].show();
+        string action = name == "Button" ? callbackName(a[2], 0) : "";
+        int id = newWidget(name, text);
+        if (name == "Button") callbacks["C " + to_string(id)] = action;
+        send({name, to_string(id), to_string(a[0].number), text});
+        result = handle(id);
+    } else if (guiModules.count("game") && name == "Screen") {
+        need(2);
+        long long w = llround(a[0].asReal()), h = llround(a[1].asReal());
+        if (w < 50 || w > 800 || h < 50 || h > 800) throw runtime_error("screen size must be 50 to 800");
+        int window = newWidget("Window", "Game"), id = newWidget("Screen", "");
+        send({"win", to_string(window), "Game"});
+        send({"screen", to_string(id), to_string(window), to_string(w), to_string(h)});
+        result = handle(id);
+    } else return false;
+    return true;
+}
+
+Value guiMethod(const Value& object, const string& method, const vector<Value>& a) {
+    int id = (int)object.number;
+    string kind = object.text.substr(1), key = to_string(id);
+    auto need = [&](size_t count) {
+        if (a.size() != count) throw runtime_error("wrong number of arguments for " + method);
+    };
+    if (kind == "Label" || kind == "Button" || kind == "Entry") {
+        if (method == "set") { need(1); widgets[id].text = a[0].show(); send({"set", key, widgets[id].text}); return Value(); }
+        if (method == "get") { need(0); return Value(widgets[id].text); }
+    } else if (kind == "Window") {
+        if (method == "mainloop") { need(0); return Value(); }
+    } else if (kind == "Screen") {
+        auto number = [&](size_t k) { return Value::Real(a[k].asReal()).show(); };
+        auto draw = [&](const string& shape, size_t numbers, size_t texts) {
+            need(numbers + texts);
+            vector<string> fields{"draw", key, shape};
+            for (size_t k = 0; k < numbers; k++) fields.push_back(number(k));
+            for (size_t k = numbers; k < a.size(); k++) fields.push_back(a[k].show());
+            send(fields);
+            return Value();
+        };
+        if (method == "rect") return draw("rect", 4, 1);
+        if (method == "line") return draw("line", 4, 1);
+        if (method == "circle") return draw("circle", 3, 1);
+        if (method == "text") return draw("text", 2, 2);
+        if (method == "clear") { need(0); send({"clear", key}); return Value(); }
+        if (method == "fill") { need(1); send({"clear", key}); send({"draw", key, "fill", a[0].show()}); return Value(); }
+        if (method == "on_key") {
+            need(2);
+            string k = a[0].show();
+            if (k != "left" && k != "right" && k != "up" && k != "down" && k != "space")
+                throw runtime_error("keys are: left right up down space");
+            callbacks["K " + key + " " + k] = callbackName(a[1], 0);
+            send({"key", key, k});
+            return Value();
+        }
+        if (method == "on_click") { need(1); callbacks["M " + key] = callbackName(a[0], 2); send({"click", key}); return Value(); }
+        if (method == "every") {
+            need(2);
+            long long ms = llround(a[0].asReal());
+            callbacks["I " + key] = callbackName(a[1], 0);
+            send({"timer", key, to_string(ms < 30 ? 30 : ms > 5000 ? 5000 : ms)});
+            return Value();
+        }
+        if (method == "stop") { need(0); callbacks.erase("I " + key); send({"timer", key, "0"}); return Value(); }
+    }
+    throw runtime_error("unknown method " + method);
+}
+
+// حدث من PristernIDLE: T رقم نص | C رقم | K رقم مفتاح | M رقم x y | I رقم
+void guiEvent(const string& line) {
+    istringstream in(line.substr(1));
+    string type, id;
+    in >> type >> id;
+    if (type == "T") {
+        string text, r;
+        getline(in >> std::ws, text);
+        for (size_t k = 0; k < text.size(); k++) {
+            if (text[k] == '\\' && k + 1 < text.size()) {
+                char c = text[++k];
+                r += c == 'n' ? '\n' : c == 't' ? '\t' : c;
+            } else r += text[k];
+        }
+        widgets[atoi(id.c_str())].text = r;
+        return;
+    }
+    string event = type + " " + id;
+    vector<Value> args;
+    if (type == "K") { string k; in >> k; event += " " + k; }
+    if (type == "M") { long long x = 0, y = 0; in >> x >> y; args = {Value(x), Value(y)}; }
+    if (callbacks.count(event)) {
+        try {
+            S f = functions[callbacks[event]];
+            invoke(f, args, callbacks[event]);
+        } catch (const exception& e) {
+            cout << "Error on line " << currentLine << ": " << e.what() << "\n    > " << currentText << endl;
+            scopes.resize(1);
+            if (type == "I") { callbacks.erase(event); send({"timer", id, "0"}); }
+        }
+    }
+    if (type == "I") send({"ack", id});
+}
+
 Value call(const E& e) {
     if (classes.count(e->text)) {                // إنشاء كائن
         Value object = Value::Dict();            // الحقول في keys و items
@@ -1314,6 +1485,9 @@ Value call(const E& e) {
     }
     if (!functions.count(e->text)) {
         Value result;
+        if (!guiModules.empty() && (e->text == "Window" || e->text == "Label" || e->text == "Button" ||
+                                    e->text == "Entry" || e->text == "Screen") &&
+            guiCreate(e->text, evaluateAll(e->kids), result)) return result;
         if (!nativeModules.empty() && native(e->text, evaluateAll(e->kids), result)) return result;
         throw runtime_error("unknown function " + e->text);
     }
@@ -1328,6 +1502,12 @@ Value evaluate(const E& e) {
         if (Value* v = findVariable(e->text)) return *v;
         if (e->text == "pi") return Value::Real(3.141592653589793);
         if (e->text == "e") return Value::Real(2.718281828459045);
+        if (functions.count(e->text)) {              // اسم دالة يمرر لزر أو مؤقت
+            Value f = Value::Dict();
+            f.type = Value::OBJECT;
+            f.text = "@fn:" + e->text;
+            return f;
+        }
         throw runtime_error("undefined or unexpected: " + e->text);
     }
     if (k == "list") return Value::List(evaluateAll(e->kids));
@@ -1381,6 +1561,8 @@ Value evaluate(const E& e) {
     if (k == "method") {
         vector<Value> args = evaluateAll(e->kids, 1);
         const string& method = e->text;
+        if (a.type == Value::OBJECT && !a.text.empty() && a.text[0] == '@')
+            return guiMethod(a, method, args);
         if (a.type == Value::OBJECT) {
             S m = findMethod(a.text, method);
             if (!m) throw runtime_error("unknown method " + method);
@@ -1984,12 +2166,16 @@ void importModule(const string& name) {
     if (name == "android" && !ifstream(name + ".ptn"))
         throw runtime_error("android works only in the Pristern app and APK");
     if (name == "install" && !ifstream("install.ptn")) { installReady = true; return; }
-    if ((name == "kivy" || name == "kive" || name == "game") && !ifstream(name + ".ptn"))
+    if ((name == "kivy" || name == "kive") && !ifstream(name + ".ptn"))
         throw runtime_error(name + " works only in the Pristern app (pristern.html)");
     if (name == "pyqt" && !ifstream(name + ".ptn"))
         throw runtime_error("pyqt works only in the Pristern app (pristern.html)");
-    if ((name == "tkinter" || name == "tekinter") && !ifstream(name + ".ptn"))
-        throw runtime_error("tkinter works only in the Pristern app (pristern.html)");
+    if ((name == "tkinter" || name == "tekinter" || name == "game") && !ifstream(name + ".ptn")) {
+        if (!getenv("PRISTERN_GUI"))
+            throw runtime_error(name + " windows need PristernIDLE.exe: open the file there and press F5");
+        guiModules.insert(name == "game" ? "game" : "tkinter");
+        return;
+    }
     ifstream file(name + ".ptn");       // ملف المستخدم، ثم المثبتة، ثم الجاهزة
     if (!file) { file.clear(); file.open("pristern_libs/" + name + ".ptn"); }
     istringstream builtIn(libraries.count(name) ? libraries.at(name) : "");
@@ -2114,7 +2300,8 @@ Signal execute(const S& s) {
         assign(s);
     } else {
         Value v = evaluate(s->value);
-        if (v.type != Value::NONE && s->value->kind != "method" && s->value->kind != "super") cout << v.show() << endl;
+        if (v.type != Value::NONE && s->value->kind != "method" && s->value->kind != "super" &&
+            !(v.type == Value::OBJECT && !v.text.empty() && v.text[0] == '@')) cout << v.show() << endl;
     }
     return NORMAL;
 }
@@ -2193,7 +2380,7 @@ int main(int argc, char* argv[]) {
     system("chcp 65001 >nul");
 #endif
     if (argc > 1 && string(argv[1]) == "--version") {
-        cout << "Pristern 2.2" << endl;
+        cout << "Pristern 2.4" << endl;
         return 0;
     }
     if (argc > 2 && string(argv[1]) == "-c") {     // pristern -c "ptprint(1)"
@@ -2207,7 +2394,11 @@ int main(int argc, char* argv[]) {
         else execute(loadLines(file, ""));
         argc = 1;
     }
-    if (argc > 1) {                        // تشغيل ملف .ptn
+    if (argc > 2 && string(argv[1]) == "-i") {
+        ifstream file(argv[2]);
+        if (file) execute(loadLines(file, ""));
+        else cout << "Error: cannot open file" << endl;
+    } else if (argc > 1) {                 // تشغيل ملف .ptn
         ifstream file(argv[1]);
         if (!file) { cout << "Error: cannot open file" << endl; return 1; }
         vector<Line> lines;
@@ -2215,8 +2406,17 @@ int main(int argc, char* argv[]) {
         execute(lines);
         return 0;
     }
-    cout << "Pristern 2.2  (type exit to quit)" << endl;
-    while (cout << ">>> " && getline(cin, line) && line != "exit") {
+    cout << "Pristern 2.4  (type exit to quit)" << endl;
+    bool prompt = true;
+    while (true) {
+        if (prompt) cout << ">>> " << flush;
+        prompt = true;
+        if (!getline(cin, line) || line == "exit") break;
+        if (!line.empty() && line[0] == '\x1e') {       // حدث من الواجهة
+            guiEvent(line);
+            prompt = false;
+            continue;
+        }
         vector<Line> lines;
         auto add = [&lines](const string& text) {
             Line l;
@@ -2228,7 +2428,7 @@ int main(int argc, char* argv[]) {
         size_t last = line.find_last_not_of(" \t");
         if (last != string::npos && line[last] == ':')   // كتلة: انتظر سطرا فارغا
             while (cout << "... " && getline(cin, line) && !line.empty())
-                add(line);
+                if (line[0] != '\x1e') add(line);     // نتجاهل أحداث النوافذ هنا
         execute(lines);
     }
     return 0;
