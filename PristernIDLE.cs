@@ -130,8 +130,8 @@ static class Theme
                 "try:             except as e:            f\"total {x}\"\n\n" +
                 "Libraries (import name):\n" +
                 "math  lists  text  random  num  numpy  pandas  csv  json\n" +
-                "tkinter  game  turtle  matplotlib  sound\n" +
-                "time  database  opencv (BMP)  requests  install",
+                "tkinter  pyqt  kivy  game  turtle  matplotlib  sound  android\n" +
+                "time  database  opencv (PNG JPG BMP)  requests  install",
                 "Pristern Reference");
         }));
         return menu;
@@ -945,10 +945,78 @@ class GuiHost
         catch (Exception e) { Debug.WriteLine(e.Message); }   // أمر ناقص أو نافذة أغلقت
     }
 
+    // ينشئ عنصرا دون وضعه في نافذة
+    void Make(string id, string kind, string text)
+    {
+        Control control = kind == "Label" ? (Control)new Label() : kind == "Button" ? (Control)new Button() : new TextBox();
+        control.Text = text;
+        control.Width = 260;
+        control.Margin = new Padding(8, 4, 8, 4);
+        if (kind == "Label") { control.AutoSize = true; control.MaximumSize = new Size(500, 0); }
+        if (kind == "Button")
+        {
+            control.Height = 34;
+            control.Click += delegate { Event("C " + id); };
+        }
+        controls[id] = control;
+    }
+
+    // رسالة قصيرة تختفي وحدها
+    void Toast(string message)
+    {
+        Form box = new Form();
+        box.FormBorderStyle = FormBorderStyle.FixedToolWindow;
+        box.Text = "Pristern";
+        box.ClientSize = new Size(360, 70);
+        box.StartPosition = FormStartPosition.CenterScreen;
+        Label label = new Label();
+        label.Text = message;
+        label.Dock = DockStyle.Fill;
+        label.TextAlign = ContentAlignment.MiddleCenter;
+        box.Controls.Add(label);
+        System.Windows.Forms.Timer timer = new System.Windows.Forms.Timer();
+        timer.Interval = 2000;
+        timer.Tick += delegate { timer.Dispose(); box.Close(); };
+        box.Show();
+        timer.Start();
+    }
+
     void Execute(string[] f)
     {
         string kind = f[0], id = f[1];
-        if (kind == "win")
+        if (kind == "toast" || kind == "share")
+        {
+            if (kind == "share")
+            {
+                if (f[2].Length > 0) Clipboard.SetText(f[2]);
+                Toast("Copied: " + f[2]);
+            }
+            else Toast(f[2]);
+        }
+        else if (kind == "new") Make(id, f[2], f[3]);
+        else if (kind == "box")
+        {
+            FlowLayoutPanel box = new FlowLayoutPanel();
+            box.FlowDirection = f[2] == "Row" ? FlowDirection.LeftToRight : FlowDirection.TopDown;
+            box.WrapContents = false;
+            box.AutoSize = true;
+            box.Margin = new Padding(0);
+            panels[id] = box;
+            controls[id] = box;
+        }
+        else if (kind == "add")
+        {
+            if (panels.ContainsKey(id) && controls.ContainsKey(f[2]))
+            {
+                panels[id].Controls.Add(controls[f[2]]);
+                owners[f[2]] = id;
+            }
+        }
+        else if (kind == "show")
+        {
+            if (windows.ContainsKey(id) && !windows[id].IsDisposed) windows[id].Show();
+        }
+        else if (kind == "win")
         {
             GameWindow window = new GameWindow();
             window.Text = f[2];
@@ -964,25 +1032,19 @@ class GuiHost
             window.Controls.Add(panel);
             windows[id] = window;
             panels[id] = panel;
+            controls[id] = window;
+            bool hidden = f.Length > 3;
             window.FormClosed += delegate
             {
                 foreach (KeyValuePair<string, string> pair in owners)
                     if (pair.Value == id && timers.ContainsKey(pair.Key)) timers[pair.Key].Stop();
             };
-            window.Show();
+            if (!hidden) window.Show();
         }
         else if (kind == "Label" || kind == "Button" || kind == "Entry")
         {
-            Control control = kind == "Label" ? (Control)new Label() : kind == "Button" ? (Control)new Button() : new TextBox();
-            control.Text = f[3];
-            control.Width = 260;
-            if (kind == "Label") { control.AutoSize = true; control.MaximumSize = new Size(500, 0); }
-            if (kind == "Button")
-            {
-                control.Height = 34;
-                control.Click += delegate { Event("C " + id); };
-            }
-            Add(id, f[2], control);
+            Make(id, kind, f[3]);
+            Add(id, f[2], controls[id]);
         }
         else if (kind == "set")
         {
