@@ -6,14 +6,26 @@ jobs:
     steps:
       - uses: actions/checkout@v4
       - name: Build interpreter
-        run: g++ -std=c++17 -O2 -static "-Wl,--stack,16777216" pristern.cpp -o pristern.exe
+        shell: pwsh
+        run: |
+          $extra = @()
+          if (Test-Path pristern.ico) {
+            '1 ICON "pristern.ico"' | Set-Content -Encoding ascii icon.rc
+            windres icon.rc -O coff -o icon.res
+            if ($LASTEXITCODE -ne 0) { exit 1 }
+            $extra = @('icon.res')
+          }
+          g++ -std=c++17 -O2 -static "-Wl,--stack,16777216" pristern.cpp @extra -o pristern.exe
+          if ($LASTEXITCODE -ne 0) { exit 1 }
       - name: Test
         run: ./pristern.exe -c "ptprint(1 + 1)"
       - name: Build IDLE
         shell: pwsh
         run: |
           $csc = "$env:WINDIR\Microsoft.NET\Framework64\v4.0.30319\csc.exe"
-          & $csc /nologo /codepage:65001 /target:winexe /out:PristernIDLE.exe "/resource:pristern.exe,pristern.exe" PristernIDLE.cs
+          $icon = @()
+          if (Test-Path pristern.ico) { $icon = @("/win32icon:pristern.ico") }
+          & $csc @icon /nologo /codepage:65001 /target:winexe /out:PristernIDLE.exe "/resource:pristern.exe,pristern.exe" PristernIDLE.cs
           if ($LASTEXITCODE -ne 0) { exit 1 }
       - uses: actions/upload-artifact@v4
         with:
