@@ -1,0 +1,23 @@
+name: Build EXE
+on: [push, workflow_dispatch]
+jobs:
+  exe:
+    runs-on: windows-latest
+    steps:
+      - uses: actions/checkout@v4
+      - name: Build interpreter
+        run: g++ -std=c++17 -O2 -static "-Wl,--stack,16777216" pristern.cpp -o pristern.exe
+      - name: Test
+        run: ./pristern.exe -c "ptprint(1 + 1)"
+      - name: Build IDLE
+        shell: pwsh
+        run: |
+          $csc = "$env:WINDIR\Microsoft.NET\Framework64\v4.0.30319\csc.exe"
+          & $csc /nologo /codepage:65001 /target:winexe /out:PristernIDLE.exe "/resource:pristern.exe,pristern.exe" PristernIDLE.cs
+          if ($LASTEXITCODE -ne 0) { exit 1 }
+      - uses: actions/upload-artifact@v4
+        with:
+          name: Pristern-exe
+          path: |
+            PristernIDLE.exe
+            pristern.exe
