@@ -12,6 +12,7 @@
 #include <ctime>
 #include <thread>
 #include <filesystem>
+#include <functional>
 #include <fstream>
 #include <iostream>
 #include <map>
@@ -25,7 +26,12 @@
 using namespace std;
 
 // ---------- القيم: عدد صحيح أو عشري أو نص أو لا شيء ----------
+struct Stmt;
+struct FileState { string name; fstream stream; bool readable = false, writable = false; };
 struct Value {
+    bool frozen = false;                   // صف (tuple) لا يتغير
+    shared_ptr<Stmt> fn;                   // دالة محفوظة في متغير أو lambda
+    shared_ptr<FileState> file;            // ملف مفتوح بـ open
     enum Type { NONE, NUMBER, REAL, TEXT, LIST, BOOL, DICT, OBJECT } type = NONE;
     shared_ptr<vector<Value>> items;       // القائمة تُشارك بالمرجع مثل Python
     long long number = 0;
@@ -76,13 +82,14 @@ struct Value {
         }
         if (type == LIST) {
             if (depth > 20) return "[...]";
-            string s = "[";
+            string s = frozen ? "(" : "[";
             for (size_t k = 0; k < items->size(); k++) {
                 const Value& v = (*items)[k];
                 if (k) s += ", ";
                 s += v.type == TEXT ? "'" + v.text + "'" : v.show(depth + 1);
             }
-            return s + "]";
+            if (frozen && items->size() == 1) s += ",";
+            return s + (frozen ? ")" : "]");
         }
         if (type == BOOL) return number ? "True" : "False";
         if (type == NUMBER) return to_string(number);
@@ -144,6 +151,7 @@ Value& entry(Value& dict, const Value& key, bool create) {
 }
 
 bool equals(const Value& a, const Value& b, int depth = 0) {
+    if (a.type == Value::LIST && b.type == Value::LIST && a.frozen != b.frozen) return false;
     if (a.isNumeric() && b.isNumeric()) return a.asReal() == b.asReal();
     if (a.type != b.type) return false;
     if (a.type == Value::OBJECT) return a.items == b.items;
@@ -172,6 +180,8 @@ Value& element(vector<Value>& v, const Value& index) {
     return v[(size_t)k];
 }
 
+vector<string> errors;                      // أخطاء except الجارية، لأمر raise وحده
+
 bool installReady = false;                 // بعد import install
 
 // الدوال الجاهزة وأقل وأكثر عدد من القيم لكل منها
@@ -199,7 +209,10 @@ Value calculate(const string& op, const Value& x, const Value& y) {
     if (op == "+" && x.type == Value::LIST && y.type == Value::LIST) {
         vector<Value> joined = *x.items;
         joined.insert(joined.end(), y.items->begin(), y.items->end());
-        return Value::List(joined);
+        if (x.frozen != y.frozen) throw runtime_error("cannot join a tuple with a list");
+        Value r = Value::List(joined);
+        r.frozen = x.frozen;
+        return r;
     }
     if (op == "+" && x.type == Value::TEXT && y.type == Value::TEXT)
         return Value(x.text + y.text);                     // دمج نصين
@@ -245,6 +258,24 @@ string currentText, currentModule;
 
 void at(const Line& line) { currentLine = line.number; currentText = line; currentModule = line.module; }
 
+// علامة النص الثلاثي المفتوح في السطر، أو فارغ إن أغلقت كل النصوص
+string openTriple(const string& s, string open) {
+    for (size_t i = 0; i < s.size();) {
+        if (!open.empty()) {
+            size_t close = s.find(open, i);
+            if (close == string::npos) return open;
+            i = close + 3; open.clear();
+        } else if (s[i] == '#') break;
+        else if (s.compare(i, 3, "\"\"\"") == 0 || s.compare(i, 3, "'''") == 0) { open = s.substr(i, 3); i += 3; }
+        else if (s[i] == '"' || s[i] == '\'') {
+            size_t close = s.find(s[i], i + 1);
+            if (close == string::npos) break;
+            i = close + 1;
+        } else i++;
+    }
+    return open;
+}
+
 vector<Line> loadLines(istream& file, const string& module) {
     vector<Line> lines;
     string text;
@@ -254,7 +285,18 @@ vector<Line> loadLines(istream& file, const string& module) {
         static_cast<string&>(l) = text;
         l.number = (int)lines.size() + 1;
         l.module = module;
+        string open = openTriple(text, "");
+        while (!open.empty() && getline(file, text)) {      // نص على عدة أسطر
+            if (!text.empty() && text.back() == '\r') text.pop_back();
+            static_cast<string&>(l) += "\n" + text;
+            open = openTriple(text, open);
+            lines.push_back(Line());                        // للحفاظ على ترقيم الأسطر
+        }
+        size_t skipped = 0;
+        while (!lines.empty() && lines.back().number == 0) { lines.pop_back(); skipped++; }
+        l.number = (int)lines.size() + 1;
         lines.push_back(l);
+        lines.insert(lines.end(), skipped, Line());
     }
     return lines;
 }
@@ -262,8 +304,9 @@ vector<Line> loadLines(istream& file, const string& module) {
 // نص بين علامتين مع رموز الهروب (سطر جديد ومسافة جدولة)
 string unquote(const string& s) {
     string r;
-    for (size_t k = 1; k + 1 < s.size(); k++) {
-        if (s[k] == '\\' && k + 2 < s.size() && string("nt\\").find(s[k + 1]) != string::npos) {
+    size_t q = s.size() >= 6 && s[1] == s[0] && s[2] == s[0] ? 3 : 1;
+    for (size_t k = q; k + q < s.size(); k++) {
+        if (s[k] == '\\' && k + 1 + q < s.size() && string("nt\\").find(s[k + 1]) != string::npos) {
             k++;
             r += s[k] == 'n' ? '\n' : s[k] == 't' ? '\t' : '\\';
         } else r += s[k];
@@ -274,7 +317,8 @@ string unquote(const string& s) {
 bool isName(const string& s) {
     static const set<string> reserved = {"let", "if", "else", "while", "for",
                                          "def", "return", "ptprint", "elif", "break", "continue",
-                                         "and", "or", "not", "True", "False", "in", "import", "class", "try", "except", "as", "super"};
+                                         "and", "or", "not", "True", "False", "in", "import", "class", "try", "except", "as", "super",
+                                         "raise", "finally", "global", "lambda", "with"};
     return !s.empty() && (isalpha((unsigned char)s[0]) || s[0] == '_') && !reserved.count(s);
 }
 
@@ -306,10 +350,14 @@ vector<string> tokenize(const string& s) {
         if (c == '#') break;                       // تعليق
         if (isspace(c)) { i++; continue; }
         size_t start = i;
-        if (c == '"' || c == '\'') {               // نص
-            size_t close = s.find(c, i + 1);
+        auto quoted = [&](size_t from) {          // نهاية النص، عاديا أو ثلاثيا
+            size_t n = s.compare(from, 3, string(3, s[from])) == 0 ? 3 : 1;
+            size_t close = s.find(string(n, s[from]), from + n);
             if (close == string::npos) throw runtime_error("missing closing quote");
-            i = close + 1;
+            return close + n;
+        };
+        if (c == '"' || c == '\'') {               // نص
+            i = quoted(i);
         } else if (isdigit(c)) {
             while (i < s.size() && isdigit((unsigned char)s[i])) i++;
             if (i + 1 < s.size() && s[i] == '.' && isdigit((unsigned char)s[i + 1])) {
@@ -317,9 +365,7 @@ vector<string> tokenize(const string& s) {
                 while (i < s.size() && isdigit((unsigned char)s[i])) i++;
             }
         } else if (c == 'f' && i + 1 < s.size() && (s[i + 1] == '"' || s[i + 1] == '\'')) {
-            size_t close = s.find(s[i + 1], i + 2);
-            if (close == string::npos) throw runtime_error("missing closing quote");
-            i = close + 1;
+            i = quoted(i + 1);
         } else if (isalpha(c) || c == '_') {
             while (i < s.size() && (isalnum((unsigned char)s[i]) || s[i] == '_')) i++;
         } else if (string("+-*/%()<>=!:,[].{}").find(c) != string::npos) {
@@ -338,8 +384,11 @@ vector<string> tokenize(const string& s) {
 // ---------- شجرة AST ----------
 struct Expr;
 typedef shared_ptr<Expr> E;
+struct Stmt;
 struct Expr {                      // عقدة تعبير
     string kind, text;             // النوع، والعملية أو الاسم
+    shared_ptr<Stmt> fn;           // جسم lambda
+    vector<string> names;          // متغيرات for داخل القائمة
     Value value;                   // للقيم الثابتة
     vector<E> kids;
 };
@@ -367,6 +416,11 @@ struct Stmt {                      // عقدة أمر
     S update;                      // تحديث for
     bool declares = false;
     Block body;
+    Block last;                    // كتلة finally
+    bool hasExcept = false, hasFinally = false;
+    vector<string> names;          // أسماء التفكيك و global
+    vector<S> targets;             // أهداف a, b = ...
+    map<string, Value> captured;   // متغيرات يلتقطها lambda
 };
 
 typedef map<string, Value> Scope;
@@ -385,6 +439,18 @@ bool isAssign(const string& op) {
     return op == "=" || op == "+=" || op == "-=" || op == "*=" || op == "/=" ||
            op == "//=" || op == "%=" || op == "**=";
 }
+// هل في السطر فاصلة خارج الأقواس قبل علامة = (مثل a, b = ...)
+bool isUnpack(const vector<string>& t) {
+    int depth = 0;
+    bool comma = false;
+    for (const string& s : t) {
+        if (s == "(" || s == "[" || s == "{") depth++;
+        else if (s == ")" || s == "]" || s == "}") depth--;
+        else if (depth == 0 && s == ",") comma = true;
+        else if (depth == 0 && s == "=") return comma;
+    }
+    return false;
+}
 bool isAssignment(const vector<string>& t) {
     int depth = 0;
     for (const string& s : t) {
@@ -400,6 +466,7 @@ bool isAssignment(const vector<string>& t) {
 struct Parser {
     vector<string> t;
     size_t pos = 0;
+    Line line;
 
     string peek() { return pos < t.size() ? t[pos] : ""; }
     string next() { string s = peek(); pos++; return s; }
@@ -416,6 +483,41 @@ struct Parser {
     }
 
     E expression() {
+        if (accept("lambda")) {
+            E e = make("lambda");
+            e->fn = make_shared<Stmt>();
+            e->fn->kind = "def";
+            while (peek() != ":") {
+                e->fn->params.push_back(name("parameter"));
+                if (accept("=")) e->fn->defaults.push_back(expression());
+                else if (!e->fn->defaults.empty())
+                    throw runtime_error("a parameter without default cannot follow one with default");
+                if (peek() != ":") expect(",");
+            }
+            expect(":");
+            S give = make_shared<Stmt>();
+            give->kind = "return";
+            give->line = line;
+            give->value = expression();
+            e->fn->line = line;
+            e->fn->body = {give};
+            return e;
+        }
+        E value = disjunction();
+        if (!accept("if")) return value;            // a if c else b
+        E condition = disjunction();
+        expect("else");
+        return make("choose", "", {condition, value, expression()});
+    }
+    // قيمة أو عدة قيم بفواصل (صف)
+    E values() {
+        E first = expression();
+        if (peek() != ",") return first;
+        vector<E> items = {first};
+        while (accept(",") && !peek().empty()) items.push_back(expression());
+        return make("tuple", "", items);
+    }
+    E disjunction() {
         E left = conjunction();
         while (accept("or")) left = make("or", "", {left, conjunction()});
         return left;
@@ -465,9 +567,18 @@ struct Parser {
         E v = primary();
         while (true) {
             if (accept("[")) {
-                E index = expression();
+                E from = peek() == ":" ? constant(Value()) : expression();
+                if (accept(":")) {                   // تقطيع a[i:j:k]
+                    E to = peek() == ":" || peek() == "]" ? constant(Value()) : expression();
+                    E step = constant(Value());
+                    if (accept(":") && peek() != "]") step = expression();
+                    v = make("slice", "", {v, from, to, step});
+                } else v = make("index", "", {v, from});
                 expect("]");
-                v = make("index", "", {v, index});
+            } else if (peek() == "(") {              // استدعاء دالة محفوظة: a[0](x)
+                vector<E> kids = arguments();
+                kids.insert(kids.begin(), v);
+                v = make("apply", "", kids);
             } else if (accept(".")) {
                 string method = next();
                 if (peek() != "(") {                 // حقل: obj.name
@@ -475,7 +586,7 @@ struct Parser {
                     v = make("attr", method, {v});
                     continue;
                 }
-                vector<E> kids = list("(", ")");
+                vector<E> kids = arguments();
                 kids.insert(kids.begin(), v);
                 v = make("method", method, kids);
             } else return v;
@@ -490,6 +601,55 @@ struct Parser {
         }
         pos++;
         return items;
+    }
+    // قيم الاستدعاء، ومنها المسماة: f(1, b=2)
+    vector<E> arguments() {
+        vector<E> items;
+        bool named = false;
+        expect("(");
+        while (peek() != ")") {
+            if (pos + 1 < t.size() && t[pos + 1] == "=" && isName(peek())) {
+                string key = next();
+                pos++;
+                for (const E& other : items)
+                    if (other->kind == "named" && other->text == key) throw runtime_error("repeated argument " + key);
+                items.push_back(make("named", key, {expression()}));
+                named = true;
+            } else {
+                if (named) throw runtime_error("a value without a name cannot follow a named one");
+                items.push_back(expression());
+            }
+            if (peek() != ")") expect(",");
+        }
+        pos++;
+        return items;
+    }
+    // [قيمة for x in ... if ...]
+    E listLiteral() {
+        expect("[");
+        if (accept("]")) return make("list");
+        E first = expression();
+        if (peek() != "for") {
+            vector<E> items = {first};
+            while (peek() != "]") {
+                expect(",");
+                if (peek() == "]") break;
+                items.push_back(expression());
+            }
+            pos++;
+            return make("list", "", items);
+        }
+        E result = make("comprehension", "", {first});
+        while (peek() == "for" || peek() == "if") {
+            if (next() == "if") { result->kids.push_back(make("filter", "", {disjunction()})); continue; }
+            E loop = make("each");
+            do loop->names.push_back(name("variable")); while (accept(","));
+            expect("in");
+            loop->kids = {disjunction()};
+            result->kids.push_back(loop);
+        }
+        expect("]");
+        return result;
     }
     // f"... {expression} ... {x:.2f}"
     E formatted(const string& body) {
@@ -535,9 +695,19 @@ struct Parser {
         string s = peek();
         if (s.empty() || (s == ")" && pos > 0 && t[pos - 1] != "("))
             throw runtime_error("a value is missing after " + (pos ? t[pos - 1] : string("this")));
-        if (s == "[") return make("list", "", list("[", "]"));
+        if (s == "[") return listLiteral();
         pos++;
-        if (s == "(") { E e = expression(); expect(")"); return e; }
+        if (s == "(") {
+            if (accept(")")) return make("tuple");
+            E e = expression();
+            if (peek() == ",") {                  // صف (1, 2) أو (1,)
+                vector<E> items = {e};
+                while (accept(",") && peek() != ")") items.push_back(expression());
+                e = make("tuple", "", items);
+            }
+            expect(")");
+            return e;
+        }
         if (s == "{") {                          // قاموس {مفتاح: قيمة}
             vector<E> pairs;
             while (peek() != "}") {
@@ -554,34 +724,44 @@ struct Parser {
             expect(")");
             expect(".");
             string method = next();
-            return make("super", method, list("(", ")"));
+            return make("super", method, arguments());
         }
         if (s == "True" || s == "False") return constant(Value::Bool(s == "True"));
         if (s.size() > 1 && s[0] == 'f' && (s[1] == '"' || s[1] == '\''))
-            return formatted(s.substr(2, s.size() - 3));
+            {
+            size_t q = s.size() >= 7 && s[2] == s[1] && s[3] == s[1] ? 3 : 1;
+            return formatted(s.substr(1 + q, s.size() - 1 - 2 * q));
+        }
         if (s[0] == '"' || s[0] == '\'') return constant(Value(unquote(s)));
         if (isdigit((unsigned char)s[0]))
             return constant(s.find('.') == string::npos ? Value(stoll(s)) : Value::Real(stod(s)));
         if (peek() == "(" && builtins.count(s)) {
-            vector<E> args = list("(", ")");
+            vector<E> args = arguments();
+            for (const E& a : args)
+                if (a->kind == "named") throw runtime_error(s + " does not take named arguments");
             pair<size_t, size_t> count = builtins.at(s);
             if (args.size() < count.first || args.size() > count.second)
                 throw runtime_error("wrong number of arguments for " + s);
             return make("builtin", s, args);
         }
         if (!isName(s)) throw runtime_error("a value is missing before " + s);
-        if (peek() == "(") return make("call", s, list("(", ")"));
+        if (peek() == "(") return make("call", s, arguments());
         return make("name", s);
     }
     // x = v أو x += v أو x++ أو a[i] = v
-    S assignment() {
+    S target() {
         S s = make_shared<Stmt>();
         s->kind = "assign";
+        s->op = "=";
         s->name = name("variable");
         while (peek() == "[" || peek() == ".") {
             if (next() == "[") { s->args.push_back(expression()); expect("]"); }
             else s->args.push_back(make("field", this->name("attribute")));
         }
+        return s;
+    }
+    S assignment() {
+        S s = target();
         s->op = next();
         if ((s->op == "+" || s->op == "-") && accept(s->op)) {
             s->op += "=";
@@ -634,6 +814,7 @@ struct Program {
     S statement(size_t indent, Context context) {
         const Line line = code[i++];
         Parser p{tokenize(line)};
+        p.line = line;
         string first = p.peek();
         S s = make_shared<Stmt>();
         s->kind = first;
@@ -673,9 +854,9 @@ struct Program {
         if (first == "for" && p.t.size() > 1 && p.t[1] != "(") {     // for x in list:
             p.pos++;
             s->kind = "foreach";
-            s->name = p.name("variable");
+            do s->names.push_back(p.name("variable")); while (p.accept(","));
             p.expect("in");
-            s->value = p.expression();
+            s->value = p.values();
             s->body = body(p, line, indent, inLoop);
             return s;
         }
@@ -696,16 +877,36 @@ struct Program {
             return s;
         }
         if (first == "except") throw runtime_error("except without try");
+        if (first == "finally") throw runtime_error("finally without try");
         if (first == "try") {
             p.pos++;
             s->body = body(p, line, indent, context);
-            Parser q{i < code.size() && indentOf(code[i]) == indent ? tokenize(code[i]) : vector<string>()};
-            if (q.peek() != "except") { at(line); throw runtime_error("try needs except"); }
-            const Line header = code[i++];
-            at(header);
-            q.pos++;
-            if (q.accept("as")) s->name = q.name("variable");
-            s->handler = body(q, header, indent, context);
+            auto follows = [&](const string& word) {
+                return i < code.size() && indentOf(code[i]) == indent && tokenize(code[i]).front() == word;
+            };
+            for (const string word : {"except", "finally"}) {
+                if (!follows(word)) continue;
+                const Line header = code[i++];
+                at(header);
+                Parser q{tokenize(header)};
+                q.pos++;
+                if (word == "except") {
+                    s->hasExcept = true;
+                    if (q.accept("as")) s->name = q.name("variable");
+                    s->handler = body(q, header, indent, context);
+                } else {
+                    s->hasFinally = true;
+                    s->last = body(q, header, indent, context);
+                }
+            }
+            if (!s->hasExcept && !s->hasFinally) { at(line); throw runtime_error("try needs except"); }
+            return s;
+        }
+        if (first == "with") {                      // with open(...) as f:
+            p.pos++;
+            s->value = p.expression();
+            if (p.accept("as")) s->name = p.name("variable");
+            s->body = body(p, line, indent, context);
             return s;
         }
         if (first == "def") {
@@ -759,15 +960,28 @@ struct Program {
         } else if (first == "return") {
             if (!context.func) throw runtime_error("return outside a function");
             p.pos++;
-            if (!p.peek().empty()) s->value = p.expression();
+            if (!p.peek().empty()) s->value = p.values();
         } else if (first == "ptprint") {
             p.pos++;
             s->args = p.list("(", ")");
         } else if (first == "let") {
             p.pos++;
-            s->name = p.name("variable");
+            do s->names.push_back(p.name("variable")); while (p.accept(","));
             p.expect("=");
-            s->value = p.expression();
+            s->value = p.values();
+        } else if (first == "raise") {
+            p.pos++;
+            if (!p.peek().empty()) s->value = p.expression();
+        } else if (first == "global") {
+            if (!context.func) throw runtime_error("global works only inside a function");
+            p.pos++;
+            do s->names.push_back(p.name("variable")); while (p.accept(","));
+        } else if (isName(first) && isUnpack(p.t)) {
+            s->kind = "unpack";
+            do s->targets.push_back(p.target()); while (p.accept(","));
+            p.expect("=");
+            s->value = p.values();
+            for (const S& target : s->targets) target->line = line;
         } else if (isName(first) && isAssignment(p.t)) {
             s = p.assignment();
             s->line = line;
@@ -933,16 +1147,134 @@ Value builtin(const string& name, const vector<Value>& a) {
     return Value::Real(r);
 }
 
+typedef vector<pair<string, Value>> Named;
+// القيم المرتبة، وتجمع المسماة منها في named
+vector<Value> evaluateArgs(const vector<E>& list, Named& named, size_t from = 0) {
+    vector<Value> values;
+    for (size_t k = from; k < list.size(); k++) {
+        if (list[k]->kind == "named") named.push_back({list[k]->text, evaluate(list[k]->kids[0])});
+        else values.push_back(evaluate(list[k]));
+    }
+    return values;
+}
+void noNames(const Named& named, const string& name) {
+    if (!named.empty()) throw runtime_error(name + " does not take named arguments");
+}
+
 vector<Value> evaluateAll(const vector<E>& list, size_t from = 0) {
     vector<Value> values;
     for (size_t k = from; k < list.size(); k++) values.push_back(evaluate(list[k]));
     return values;
 }
 
-// دوال النصوص: upper lower split replace
+Value tupleOf(const vector<Value>& v) { Value r = Value::List(v); r.frozen = true; return r; }
+
+// العناصر التي تمر عليها for
+vector<Value> itemsOf(const Value& source) {
+    if (source.type == Value::LIST) return *source.items;
+    if (source.type == Value::TEXT) return characters(source.text);
+    if (source.type == Value::DICT) return *source.keys;
+    if (source.file) {
+        if (!source.file->readable) throw runtime_error("this file is not open for reading");
+        vector<Value> lines;
+        string line;
+        while (getline(source.file->stream, line)) {
+            if (!line.empty() && line.back() == '\r') line.pop_back();
+            lines.push_back(Value(line));
+            if (lines.size() > 100000) throw runtime_error("file too large");
+        }
+        return lines;
+    }
+    throw runtime_error("for needs a list, a text or a dictionary");
+}
+
+// يوزع قيمة على عدة أسماء
+vector<Value> unpack(const Value& v, size_t count) {
+    if (v.type != Value::LIST && v.type != Value::TEXT) throw runtime_error("cannot unpack this value");
+    vector<Value> parts = itemsOf(v);
+    if (parts.size() != count)
+        throw runtime_error("expected " + to_string(count) + " values to unpack, got " + to_string(parts.size()));
+    return parts;
+}
+
+// حدود range: البداية والنهاية والخطوة
+void rangeLimits(const vector<Value>& a, long long& from, long long& to, long long& step) {
+    if (a.empty() || a.size() > 3) throw runtime_error("wrong number of arguments for range");
+    from = a.size() > 1 ? a[0].asNumber() : 0;
+    to = a.size() > 1 ? a[1].asNumber() : a[0].asNumber();
+    step = a.size() > 2 ? a[2].asNumber() : 1;
+    if (!step) throw runtime_error("range step cannot be zero");
+    const long long big = 1000000000000000LL;
+    if (llabs(from) > big || llabs(to) > big || llabs(step) > big) throw runtime_error("number too large");
+}
+
+Value slice(const Value& source, const Value& from, const Value& to, const Value& step) {
+    if (source.type != Value::LIST && source.type != Value::TEXT) throw runtime_error("only lists and texts can be sliced");
+    vector<Value> all = source.type == Value::LIST ? *source.items : characters(source.text);
+    long long n = (long long)all.size(), s = step.type == Value::NONE ? 1 : step.asNumber();
+    if (!s) throw runtime_error("slice step cannot be zero");
+    s = max(-1000000LL, min(1000000LL, s));
+    auto edge = [&](const Value& v, long long missing) {
+        if (v.type == Value::NONE) return missing;
+        long long k = v.asNumber();
+        if (k < 0) k = max(k + n, s < 0 ? -1LL : 0LL);
+        return min(k, s < 0 ? n - 1 : n);
+    };
+    long long a = edge(from, s < 0 ? n - 1 : 0), b = edge(to, s < 0 ? -1 : n);
+    vector<Value> out;
+    for (long long k = a; s > 0 ? k < b : k > b; k += s) out.push_back(all[(size_t)k]);
+    if (source.type == Value::TEXT) {
+        string r;
+        for (const Value& c : out) r += c.text;
+        return Value(r);
+    }
+    Value r = Value::List(out);
+    r.frozen = source.frozen;
+    return r;
+}
+
+// دوال النصوص: upper lower split replace strip find join
 Value textMethod(const string& s, const string& method, const vector<Value>& a) {
+    if (method == "join" && a.size() == 1) {
+        string r;
+        bool first = true;
+        for (const Value& v : itemsOf(a[0])) {
+            if (v.type != Value::TEXT) throw runtime_error("join needs texts");
+            r += (first ? "" : s) + v.text;
+            first = false;
+            if (r.size() > 100000) throw runtime_error("text too large");
+        }
+        return Value(r);
+    }
+    if (method == "find" && (a.size() == 1 || a.size() == 2)) {
+        if (a[0].type != Value::TEXT) throw runtime_error("find needs texts");
+        vector<Value> letters = characters(s);
+        long long n = (long long)letters.size(), start = a.size() == 2 ? a[1].asNumber() : 0;
+        if (start < 0) start = max(0LL, start + n);
+        if (start > n) return Value(-1LL);
+        size_t byte = 0;
+        for (long long k = 0; k < start; k++) byte += letters[(size_t)k].text.size();
+        size_t found = s.find(a[0].text, byte);
+        if (found == string::npos) return Value(-1LL);
+        for (; byte < found; start++) byte += letters[(size_t)start].text.size();
+        return Value(start);
+    }
     for (const Value& v : a)
         if (v.type != Value::TEXT) throw runtime_error(method + " needs texts");
+    if ((method == "strip" || method == "lstrip" || method == "rstrip") && a.size() <= 1) {
+        vector<Value> letters = characters(s);
+        set<string> drop = {" ", "\t", "\n", "\r"};
+        if (a.size() == 1) {
+            drop.clear();
+            for (const Value& c : characters(a[0].text)) drop.insert(c.text);
+        }
+        size_t from = 0, to = letters.size();
+        if (method != "rstrip") while (from < to && drop.count(letters[from].text)) from++;
+        if (method != "lstrip") while (to > from && drop.count(letters[to - 1].text)) to--;
+        string r;
+        for (size_t k = from; k < to; k++) r += letters[k].text;
+        return Value(r);
+    }
     if ((method == "upper" || method == "lower") && a.empty()) {
         string r = s;
         for (char& c : r)
@@ -988,14 +1320,25 @@ string superClass;                     // أب صنف الطريقة التي ت
 Value currentSelf;
 
 // ينفذ دالة أو طريقة بقيم جاهزة
-Value invoke(const S& f, const vector<Value>& args, const string& name) {
+Value invoke(const S& f, const vector<Value>& args, const string& name, const Named& named = Named()) {
     size_t required = f->params.size() - f->defaults.size();
-    if (args.size() < required || args.size() > f->params.size())
+    if (args.size() > f->params.size() || (named.empty() && args.size() < required))
         throw runtime_error("wrong number of arguments for " + name);
     if (scopes.size() > 100) throw runtime_error("too much recursion");
-    Scope local;
-    for (size_t k = 0; k < f->params.size(); k++)
-        local[f->params[k]] = k < args.size() ? args[k] : f->values[k - required];
+    Scope local = f->captured;
+    set<size_t> given;
+    for (size_t k = 0; k < args.size(); k++) { local[f->params[k]] = args[k]; given.insert(k); }
+    for (const auto& n : named) {
+        size_t k = find(f->params.begin(), f->params.end(), n.first) - f->params.begin();
+        if (k == f->params.size()) throw runtime_error(name + " has no parameter " + n.first);
+        if (!given.insert(k).second) throw runtime_error("two values for " + n.first);
+        local[n.first] = n.second;
+    }
+    for (size_t k = 0; k < f->params.size(); k++) {
+        if (given.count(k)) continue;
+        if (k < required) throw runtime_error("wrong number of arguments for " + name);
+        local[f->params[k]] = f->values[k - required];
+    }
     int line = currentLine;
     string text = currentText, module = currentModule;
     scopes.push_back(local);
@@ -1993,7 +2336,9 @@ string callbackName(const Value& f, size_t params) {
     if (f.type != Value::OBJECT || f.text.compare(0, 4, "@fn:") != 0)
         throw runtime_error("pass a function name without ( )");
     string name = f.text.substr(4);
-    S s = functions[name];
+    S s = f.fn;
+    if (!s) throw runtime_error("pass your own function name without ( )");
+    functions[name] = s;               // لتجدها أحداث الواجهة
     if (params < s->params.size() - s->defaults.size() || params > s->params.size())
         throw runtime_error("the function " + name + " must take " + to_string(params) + " values");
     return name;
@@ -2234,33 +2579,151 @@ void guiEvent(const string& line) {
     if (type == "I") send({"ack", id});
 }
 
+bool isFunction(const Value& v) { return v.type == Value::OBJECT && v.text.compare(0, 4, "@fn:") == 0; }
+
+Value functionValue(const string& name, const S& fn) {
+    Value f = Value::Dict();
+    f.type = Value::OBJECT;
+    f.text = "@fn:" + name;
+    f.fn = fn;
+    return f;
+}
+
+// يستدعي دالة محفوظة في متغير
+Value apply(const Value& f, const vector<Value>& args, const Named& named = Named()) {
+    if (!isFunction(f)) throw runtime_error("this value is not a function");
+    string name = f.text.substr(4);
+    if (f.fn) return invoke(f.fn, args, name, named);
+    noNames(named, name);
+    pair<size_t, size_t> count = builtins.at(name);
+    if (args.size() < count.first || args.size() > count.second)
+        throw runtime_error("wrong number of arguments for " + name);
+    return builtin(name, args);
+}
+
+Value openFile(const vector<Value>& a) {
+    if (a.empty() || a.size() > 2 || a[0].type != Value::TEXT) throw runtime_error("write open(name, mode)");
+    string mode = a.size() == 2 ? a[1].show() : "r";
+    if (mode != "r" && mode != "w" && mode != "a") throw runtime_error("the mode must be r, w or a");
+    Value f = Value::Dict();
+    f.type = Value::OBJECT;
+    f.text = "file";
+    f.file = make_shared<FileState>();
+    f.file->name = a[0].text;
+    f.file->readable = mode == "r";
+    f.file->writable = mode != "r";
+    f.file->stream.open(a[0].text, mode == "r" ? ios::in : mode == "w" ? ios::out | ios::trunc : ios::out | ios::app);
+    if (!f.file->stream) throw runtime_error("cannot open file " + a[0].text);
+    return f;
+}
+
+void closeFile(const Value& f) {
+    f.file->stream.close();
+    f.file->readable = f.file->writable = false;
+}
+
+Value fileMethod(const Value& f, const string& method, const vector<Value>& a) {
+    FileState& file = *f.file;
+    if (method == "close" && a.empty()) { closeFile(f); return Value(); }
+    if (method == "write" && a.size() == 1) {
+        if (!file.writable) throw runtime_error("this file is not open for writing");
+        if (!(file.stream << a[0].show() << flush)) throw runtime_error("cannot write file " + file.name);
+        return Value();
+    }
+    if (method == "readlines" && a.empty()) return Value::List(itemsOf(f));
+    if ((method == "read" || method == "readline") && a.empty()) {
+        if (!file.readable) throw runtime_error("this file is not open for reading");
+        string text, line;
+        if (method == "readline") {
+            if (getline(file.stream, line)) text = line + (file.stream.eof() ? "" : "\n");
+        } else {
+            char c;
+            while (file.stream.get(c)) {
+                text += c;
+                if (text.size() > 1000000) throw runtime_error("file too large");
+            }
+        }
+        return Value(text);
+    }
+    throw runtime_error("unknown method or wrong arguments: " + method);
+}
+
 Value call(const E& e) {
+    Named named;
+    Value* variable = findVariable(e->text);
+    if (variable && isFunction(*variable)) {       // دالة محفوظة: let h = g
+        Value f = *variable;
+        vector<Value> args = evaluateArgs(e->kids, named);
+        return apply(f, args, named);
+    }
     if (classes.count(e->text)) {                // إنشاء كائن
         Value object = Value::Dict();            // الحقول في keys و items
         object.type = Value::OBJECT;
         object.text = e->text;
-        vector<Value> args = evaluateAll(e->kids);
+        vector<Value> args = evaluateArgs(e->kids, named);
         S init = findMethod(e->text, "init");
         if (init) {
             args.insert(args.begin(), object);
-            invoke(init, args, e->text);
-        } else if (!args.empty()) {
+            invoke(init, args, e->text, named);
+        } else if (!args.empty() || !named.empty()) {
             throw runtime_error("wrong number of arguments for " + e->text);
         }
         return object;
     }
     if (!functions.count(e->text)) {
+        vector<Value> args = evaluateArgs(e->kids, named);
+        if (e->text == "range") {
+            noNames(named, "range");
+            long long from, to, step;
+            rangeLimits(args, from, to, step);
+            vector<Value> out;
+            for (long long n = from; step > 0 ? n < to : n > to; n += step) {
+                if (out.size() >= 100000) throw runtime_error("list too large");
+                out.push_back(Value(n));
+            }
+            return Value::List(out);
+        }
+        if (e->text == "open") { noNames(named, "open"); return openFile(args); }
         Value result;
         static const set<string> guiNames = {"Window", "Label", "Button", "Entry", "Screen",
             "QApplication", "QWidget", "QLabel", "QPushButton", "QLineEdit", "QVBoxLayout", "QHBoxLayout",
             "App", "TextInput", "BoxLayout", "toast", "vibrate", "share", "save_data", "load_data"};
-        if (!guiModules.empty() && guiNames.count(e->text) &&
-            guiCreate(e->text, evaluateAll(e->kids), result)) return result;
-        if (!nativeModules.empty() && native(e->text, evaluateAll(e->kids), result)) return result;
+        if (!guiModules.empty() && guiNames.count(e->text)) {
+            noNames(named, e->text);
+            if (guiCreate(e->text, args, result)) return result;
+        }
+        if (!nativeModules.empty() && native(e->text, args, result)) { noNames(named, e->text); return result; }
         throw runtime_error("unknown function " + e->text);
     }
     S f = functions[e->text];
-    return invoke(f, evaluateAll(e->kids), e->text);
+    vector<Value> args = evaluateArgs(e->kids, named);
+    return invoke(f, args, e->text, named);
+}
+
+// [قيمة for x in ... if ...]
+void comprehend(const E& e, size_t at, vector<Value>& out) {
+    if (at == e->kids.size()) {
+        if (out.size() >= 100000) throw runtime_error("list too large");
+        out.push_back(evaluate(e->kids[0]));
+        return;
+    }
+    const E& clause = e->kids[at];
+    if (clause->kind == "filter") {
+        if (evaluate(clause->kids[0]).truth()) comprehend(e, at + 1, out);
+        return;
+    }
+    vector<Value> items = itemsOf(evaluate(clause->kids[0]));
+    size_t depth = scopes.size() - 1;
+    Scope before = scopes[depth];
+    for (const Value& item : items) {
+        vector<Value> parts = clause->names.size() == 1 ? vector<Value>{item} : unpack(item, clause->names.size());
+        for (size_t k = 0; k < parts.size(); k++) scopes[depth][clause->names[k]] = parts[k];
+        comprehend(e, at + 1, out);
+    }
+    for (const string& n : clause->names) {          // متغيرات التكرار مؤقتة
+        if (before.count(n)) scopes[depth][n] = before[n];
+        else scopes[depth].erase(n);
+    }
 }
 
 Value evaluate(const E& e) {
@@ -2270,15 +2733,25 @@ Value evaluate(const E& e) {
         if (Value* v = findVariable(e->text)) return *v;
         if (e->text == "pi") return Value::Real(3.141592653589793);
         if (e->text == "e") return Value::Real(2.718281828459045);
-        if (functions.count(e->text)) {              // اسم دالة يمرر لزر أو مؤقت
-            Value f = Value::Dict();
-            f.type = Value::OBJECT;
-            f.text = "@fn:" + e->text;
-            return f;
-        }
+        if (functions.count(e->text)) return functionValue(e->text, functions[e->text]);   // الدالة قيمة
+        if (builtins.count(e->text)) return functionValue(e->text, S());
         throw runtime_error("undefined or unexpected: " + e->text);
     }
     if (k == "list") return Value::List(evaluateAll(e->kids));
+    if (k == "tuple") return tupleOf(evaluateAll(e->kids));
+    if (k == "comprehension") {
+        vector<Value> out;
+        comprehend(e, 1, out);
+        return Value::List(out);
+    }
+    if (k == "choose") return evaluate(e->kids[evaluate(e->kids[0]).truth() ? 1 : 2]);
+    if (k == "lambda") {
+        static int count = 0;
+        S f = make_shared<Stmt>(*e->fn);
+        f->values = evaluateAll(f->defaults);
+        if (scopes.size() > 1) f->captured = scopes.back();
+        return functionValue("lambda#" + to_string(++count), f);
+    }
     if (k == "dict") {
         Value d = Value::Dict();
         for (size_t n = 0; n + 1 < e->kids.size(); n += 2) {
@@ -2310,12 +2783,22 @@ Value evaluate(const E& e) {
             throw runtime_error("super works only inside a method of a child class");
         S m = findMethod(superClass, e->text);
         if (!m) throw runtime_error("unknown method " + e->text);
-        vector<Value> args = evaluateAll(e->kids);
+        Named named;
+        vector<Value> args = evaluateArgs(e->kids, named);
         args.insert(args.begin(), currentSelf);
-        return invoke(m, args, e->text);
+        return invoke(m, args, e->text, named);
     }
 
     Value a = evaluate(e->kids[0]);
+    if (k == "apply") {
+        Named named;
+        vector<Value> args = evaluateArgs(e->kids, named, 1);
+        return apply(a, args, named);
+    }
+    if (k == "slice") {
+        Value from = evaluate(e->kids[1]), to = evaluate(e->kids[2]);
+        return slice(a, from, to, evaluate(e->kids[3]));
+    }
     if (k == "attr") {
         if (a.type == Value::OBJECT && !a.text.empty() && a.text[0] == '@') {
             if (e->text == "text") return Value(widgets[(int)a.number].text);
@@ -2336,20 +2819,59 @@ Value evaluate(const E& e) {
     if (k == "or") return Value::Bool((a.truth() || evaluate(e->kids[1]).truth()));
     if (k == "and") return Value::Bool((a.truth() && evaluate(e->kids[1]).truth()));
     if (k == "method") {
-        vector<Value> args = evaluateAll(e->kids, 1);
+        Named named;
+        vector<Value> args = evaluateArgs(e->kids, named, 1);
         const string& method = e->text;
-        if (a.type == Value::OBJECT && !a.text.empty() && a.text[0] == '@')
+        if (a.file) { noNames(named, method); return fileMethod(a, method, args); }
+        if (a.type == Value::OBJECT && !a.text.empty() && a.text[0] == '@') {
+            noNames(named, method);
             return guiMethod(a, method, args);
+        }
         if (a.type == Value::OBJECT) {
             S m = findMethod(a.text, method);
-            if (!m) throw runtime_error("unknown method " + method);
+            if (!m) {
+                long long n = findKey(a, Value(method));      // حقل يحمل دالة
+                if (n >= 0) return apply((*a.items)[(size_t)n], args, named);
+                throw runtime_error("unknown method " + method);
+            }
             args.insert(args.begin(), a);        // self
-            return invoke(m, args, method);
+            return invoke(m, args, method, named);
         }
+        if (a.type == Value::LIST && method == "sort" && args.empty() && !a.frozen) {
+            Value key, reverse = Value::Bool(false);
+            for (const auto& n : named) {
+                if (n.first == "key") key = n.second;
+                else if (n.first == "reverse") reverse = n.second;
+                else throw runtime_error("sort has no parameter " + n.first);
+            }
+            vector<pair<Value, Value>> items;          // مفتاح الترتيب ثم العنصر
+            for (const Value& v : vector<Value>(*a.items))
+                items.push_back({key.type == Value::NONE ? v : apply(key, {v}), v});
+            function<bool(const Value&, const Value&)> less = [&](const Value& x, const Value& y) -> bool {
+                if (x.type == Value::TEXT && y.type == Value::TEXT) return x.text < y.text;
+                if (x.isNumeric() && y.isNumeric()) return x.asReal() < y.asReal();
+                if (x.type == Value::LIST && y.type == Value::LIST)
+                    return lexicographical_compare(x.items->begin(), x.items->end(), y.items->begin(), y.items->end(), less);
+                throw runtime_error("cannot compare different types");
+            };
+            bool down = reverse.truth();
+            stable_sort(items.begin(), items.end(), [&](const pair<Value, Value>& x, const pair<Value, Value>& y) {
+                return down ? less(y.first, x.first) : less(x.first, y.first);
+            });
+            a.items->clear();
+            for (auto& item : items) a.items->push_back(item.second);
+            return Value();
+        }
+        noNames(named, method);
         if (a.type == Value::TEXT) return textMethod(a.text, method, args);
         if (a.type == Value::DICT) {
             if (method == "keys" && args.empty()) return Value::List(*a.keys);
             if (method == "values" && args.empty()) return Value::List(*a.items);
+            if (method == "items" && args.empty()) {
+                vector<Value> pairs;
+                for (size_t n = 0; n < a.keys->size(); n++) pairs.push_back(tupleOf({(*a.keys)[n], (*a.items)[n]}));
+                return Value::List(pairs);
+            }
             if (method == "get" && (args.size() == 1 || args.size() == 2)) {
                 long long n = findKey(a, args[0]);
                 if (n >= 0) return (*a.items)[(size_t)n];
@@ -2365,6 +2887,19 @@ Value evaluate(const E& e) {
             throw runtime_error("unknown method or wrong arguments: " + method);
         }
         if (a.type != Value::LIST) throw runtime_error(method + " does not work on this value");
+        if (a.frozen) throw runtime_error("a tuple cannot be changed");
+        if (method == "insert" && args.size() == 2) {
+            if (a.items->size() >= 100000) throw runtime_error("list too large");
+            long long n = args[0].asNumber(), size = (long long)a.items->size();
+            if (n < 0) n = max(0LL, n + size);
+            a.items->insert(a.items->begin() + min(n, size), args[1]);
+            return Value();
+        }
+        if (method == "remove" && args.size() == 1) {
+            for (size_t n = 0; n < a.items->size(); n++)
+                if (equals((*a.items)[n], args[0])) { a.items->erase(a.items->begin() + n); return Value(); }
+            throw runtime_error("the value is not in the list");
+        }
         if (method == "append" && args.size() == 1) {
             if (a.items->size() >= 100000) throw runtime_error("list too large");
             a.items->push_back(args[0]);
@@ -2441,6 +2976,7 @@ void assign(const S& s) {
         } else if (target->type == Value::DICT) {
             target = &entry(*target, steps[n], create);
         } else if (target->type == Value::LIST) {
+            if (target->frozen) throw runtime_error("a tuple cannot be changed");
             target = &element(*target->items, steps[n]);
         } else {
             throw runtime_error("only list and dictionary items can be changed");
@@ -3025,46 +3561,122 @@ Signal execute(const S& s) {
         classes[s->name] = s;
     } else if (k == "import") {
         importModule(s->name);
+    } else if (k == "global") {
+        for (const string& n : s->names) {
+            if (scopes.back().count(n)) throw runtime_error(n + " is already a local variable");
+            if (!scopes.front().count(n)) throw runtime_error(n + " is not defined, use let");
+        }
+    } else if (k == "raise") {
+        if (!s->value) {
+            if (errors.empty()) throw runtime_error("raise needs a message");
+            throw runtime_error(errors.back());
+        }
+        E what = s->value;                   // raise ValueError("...") مقبولة أيضا
+        if (what->kind == "call" && what->kids.size() == 1 && !functions.count(what->text) && !classes.count(what->text) &&
+            (what->text == "Exception" || (what->text.size() > 5 && what->text.compare(what->text.size() - 5, 5, "Error") == 0)))
+            what = what->kids[0];
+        throw runtime_error(evaluate(what).show());
+    } else if (k == "with") {
+        Value f = evaluate(s->value);
+        if (!f.file) throw runtime_error("with needs open(...)");
+        if (!s->name.empty()) scopes.back()[s->name] = f;
+        try {
+            Signal signal = run(s->body);
+            closeFile(f);
+            return signal;
+        } catch (...) {
+            closeFile(f);
+            throw;
+        }
+    } else if (k == "unpack") {
+        vector<Value> parts = unpack(evaluate(s->value), s->targets.size());
+        for (size_t n = 0; n < parts.size(); n++) {
+            s->targets[n]->value = constant(parts[n]);
+            assign(s->targets[n]);
+        }
     } else if (k == "def") {
         s->values = evaluateAll(s->defaults);
         functions[s->name] = s;
     } else if (k == "foreach") {
-        Value source = evaluate(s->value);
+        // range لا يبني قائمة، فيقبل أعدادا كبيرة
+        bool ranged = s->value->kind == "call" && s->value->text == "range" && !functions.count("range") &&
+                      !findVariable("range");
+        long long from = 0, to = 0, step = 1;
+        Value source;
         vector<Value> fixed;                 // حروف النص أو مفاتيح القاموس
-        if (source.type == Value::TEXT) fixed = characters(source.text);
-        else if (source.type == Value::DICT) fixed = *source.keys;
-        else if (source.type != Value::LIST) throw runtime_error("for needs a list, a text or a dictionary");
-        bool existed = scopes.back().count(s->name) > 0;
+        if (ranged) rangeLimits(evaluateAll(s->value->kids), from, to, step);
+        else {
+            source = evaluate(s->value);
+            if (source.type != Value::LIST) fixed = itemsOf(source);
+        }
         size_t depth = scopes.size();
+        set<string> existed;
+        for (const string& n : s->names) if (scopes.back().count(n)) existed.insert(n);
         Signal result = NORMAL;
         for (size_t n = 0; ; n++) {
-            const vector<Value>& items = source.type == Value::LIST ? *source.items : fixed;
-            if (n >= items.size()) break;
-            Value item = items[n];
-            scopes[depth - 1][s->name] = item;
+            Value item;
+            if (ranged) {
+                long long at = from + (long long)n * step;
+                if (step > 0 ? at >= to : at <= to) break;
+                item = Value(at);
+            } else {
+                const vector<Value>& items = source.type == Value::LIST ? *source.items : fixed;
+                if (n >= items.size()) break;
+                item = items[n];
+            }
+            vector<Value> parts = s->names.size() == 1 ? vector<Value>{item} : unpack(item, s->names.size());
+            for (size_t p = 0; p < parts.size(); p++) scopes[depth - 1][s->names[p]] = parts[p];
             Signal signal = loopBody(s->body);
             if (signal == BREAK) break;
             if (signal == RETURN) { result = RETURN; break; }
         }
-        if (!existed) scopes[depth - 1].erase(s->name);
+        for (const string& n : s->names) if (!existed.count(n)) scopes[depth - 1].erase(n);
         return result;
     } else if (k == "try") {
         size_t depth = scopes.size();
         string outerSuper = superClass;
         Value outerSelf = currentSelf;
-        string message;
+        auto unwind = [&]() {                // الخطأ ربما خرج من داخل دالة
+            scopes.resize(depth);
+            superClass = outerSuper;
+            currentSelf = outerSelf;
+        };
+        auto handled = [&]() -> Signal {
+            if (!s->hasExcept) return run(s->body);
+            string message;
+            try {
+                return run(s->body);
+            } catch (const exception& e) {
+                message = e.what();
+            }
+            unwind();
+            bool existed = !s->name.empty() && scopes.back().count(s->name);
+            if (!s->name.empty()) scopes.back()[s->name] = Value(message);
+            errors.push_back(message);
+            struct Pop { ~Pop() { errors.pop_back(); } } pop;
+            Signal signal = run(s->handler);
+            if (!s->name.empty() && !existed) scopes[depth - 1].erase(s->name);
+            return signal;
+        };
+        if (!s->hasFinally) return handled();
+        Signal signal = NORMAL;
+        exception_ptr failed;
         try {
-            return run(s->body);
-        } catch (const exception& e) {
-            message = e.what();
+            signal = handled();
+        } catch (...) {
+            failed = current_exception();
         }
-        scopes.resize(depth);                // الخطأ ربما خرج من داخل دالة
-        superClass = outerSuper;
-        currentSelf = outerSelf;
-        bool existed = !s->name.empty() && scopes.back().count(s->name);
-        if (!s->name.empty()) scopes.back()[s->name] = Value(message);
-        Signal signal = run(s->handler);
-        if (!s->name.empty() && !existed) scopes[depth - 1].erase(s->name);
+        Value kept = returned;
+        int line = currentLine;
+        string text = currentText, module = currentModule;
+        if (failed) unwind();
+        Signal other = run(s->last);
+        if (other != NORMAL) return other;
+        returned = kept;
+        if (failed) {
+            currentLine = line; currentText = text; currentModule = module;
+            rethrow_exception(failed);
+        }
         return signal;
     } else if (k == "break") {
         return BREAK;
@@ -3078,15 +3690,20 @@ Signal execute(const S& s) {
         for (size_t n = 0; n < args.size(); n++) cout << (n ? " " : "") << args[n].show();
         cout << endl;
     } else if (k == "let") {
-        if (scopes.back().count(s->name))
-            throw runtime_error(s->name + " already exists, use " + s->name + " = ...");
+        for (const string& n : s->names)
+            if (scopes.back().count(n)) throw runtime_error(n + " already exists, use " + n + " = ...");
         Value v = evaluate(s->value);
-        scopes.back()[s->name] = v;
+        if (s->names.size() == 1) scopes.back()[s->names[0]] = v;
+        else {
+            vector<Value> parts = unpack(v, s->names.size());
+            for (size_t n = 0; n < parts.size(); n++) scopes.back()[s->names[n]] = parts[n];
+        }
     } else if (k == "assign") {
         assign(s);
     } else {
         Value v = evaluate(s->value);
         if (v.type != Value::NONE && s->value->kind != "method" && s->value->kind != "super" &&
+            s->value->kind != "apply" &&
             !(v.type == Value::OBJECT && !v.text.empty() && v.text[0] == '@')) cout << v.show() << endl;
     }
     return NORMAL;
@@ -3130,6 +3747,9 @@ string hint(const string& m) {
         {"unknown parent", "Write the parent class before the child class."},
         {"needs self", "The first parameter of a method is self: def bark(self):"},
         {"unknown method", "Check the method name inside the class."},
+        {"tuple cannot", "A tuple is fixed. Use a list [ ] if you need to change it."},
+        {"to unpack", "The number of names must match the number of values."},
+        {"named argument", "Write the values in order, without name=."},
         {"try needs except", "After the try block write except: at the same indentation."},
         {"except without", "except must come right after a try block."},
         {"f-string", "Write values as {name} inside f\"...\"."},
@@ -3211,6 +3831,17 @@ int main(int argc, char* argv[]) {
             lines.push_back(l);
         };
         add(line);
+        string open = openTriple(line, "");
+        while (!open.empty() && (cout << "... " << flush) && getline(cin, line)) {
+            add(line);
+            open = openTriple(line, open);
+        }
+        if (lines.size() > 1) {
+            string all;
+            for (const Line& l : lines) all += (all.empty() ? "" : "\n") + l;
+            static_cast<string&>(lines[0]) = all;
+            lines.resize(1);
+        }
         size_t last = line.find_last_not_of(" \t");
         if (last != string::npos && line[last] == ':')   // كتلة: انتظر سطرا فارغا
             while (cout << "... " && getline(cin, line) && !line.empty())

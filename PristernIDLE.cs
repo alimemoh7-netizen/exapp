@@ -141,6 +141,13 @@ static class Theme
 interface IThemed { void ApplyTheme(); }
 
 // ---------- نافذة Shell ----------
+// أيقونة البرنامج المضمنة في ملف exe
+static class AppIcon
+{
+    public static readonly System.Drawing.Icon Value =
+        System.Drawing.Icon.ExtractAssociatedIcon(Application.ExecutablePath);
+}
+
 class Shell : Form, IThemed
 {
     readonly RichTextBox box = Program.Box();
@@ -155,6 +162,7 @@ class Shell : Form, IThemed
 
     public Shell()
     {
+        Icon = AppIcon.Value;
         Text = "Pristern IDLE - Shell";
         Size = new Size(820, 560);
         StartPosition = FormStartPosition.CenterScreen;
@@ -453,7 +461,7 @@ class Editor : Form, IThemed
 
     static readonly Regex tokens = new Regex(
         "(?<com>#[^\n]*)|(?<str>f?\"[^\"\n]*\"?|f?'[^'\n]*'?)|" +
-        "(?<key>\\b(let|if|elif|else|while|for|break|continue|def|return|class|import|in|not|and|or|try|except|as|True|False|self|super)\\b)|" +
+        "(?<key>\\b(let|if|elif|else|while|for|break|continue|def|return|class|import|in|not|and|or|try|except|finally|raise|global|lambda|with|as|True|False|self|super)\\b)|" +
         "(?<fn>\\b(ptprint|input|len|int|float|str|abs|round|min|max|sum|sqrt|readfile|writefile|readlines)\\b)");
 
     readonly Shell shell;
@@ -468,6 +476,7 @@ class Editor : Form, IThemed
 
     public Editor(Shell shell, string file)
     {
+        Icon = AppIcon.Value;
         this.shell = shell;
         Size = new Size(760, 600);
 
@@ -713,7 +722,7 @@ class Editor : Form, IThemed
         int length = box.SelectionStart - start;
         string prefix = box.Text.Substring(start, length);
         SortedDictionary<string, bool> words = new SortedDictionary<string, bool>();
-        string all = "let if elif else while for break continue def return class import try except ptprint input len range " + box.Text;
+        string all = "let if elif else while for break continue def return class import try except finally raise global lambda with ptprint input len range " + box.Text;
         foreach (Match m in Regex.Matches(all, "[A-Za-z_]\\w+"))
             if (m.Value.StartsWith(prefix) && m.Value != prefix) words[m.Value] = true;
         if (words.Count == 0) return;
@@ -763,6 +772,7 @@ class FindDialog : Form
 
     public FindDialog(RichTextBox box)
     {
+        Icon = AppIcon.Value;
         this.box = box;
         Text = "Find / Replace";
         ClientSize = new Size(360, 110);
