@@ -1,0 +1,30 @@
+name: Build APK
+on: [push, workflow_dispatch]
+env:
+  APP_NAME: My Notes
+  APP_ID: com.pristern.mynotes
+jobs:
+  apk:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - name: Prepare project
+        run: |
+          unzip -o Pristern_android.zip
+          if ls *.ptn >/dev/null 2>&1; then cp *.ptn app/src/main/assets/; fi
+          if [ -f icon.png ]; then
+            rm app/src/main/res/drawable/icon.xml
+            cp icon.png app/src/main/res/drawable/icon.png
+          fi
+      - uses: actions/setup-java@v4
+        with:
+          distribution: temurin
+          java-version: 17
+      - uses: gradle/actions/setup-gradle@v4
+        with:
+          gradle-version: '8.7'
+      - run: gradle assembleDebug
+      - uses: actions/upload-artifact@v4
+        with:
+          name: Pristern-apk
+          path: app/build/outputs/apk/debug/app-debug.apk
