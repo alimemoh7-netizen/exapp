@@ -13,6 +13,10 @@
 #include <thread>
 #include <filesystem>
 #include <functional>
+#include <regex>
+#ifdef _WIN32
+#include <io.h>
+#endif
 #include <fstream>
 #include <iostream>
 #include <map>
@@ -24,6 +28,9 @@
 #include <string>
 #include <vector>
 using namespace std;
+
+// خطأ كتبه المبرمج بـ raise أو error: يعرض كما هو دون ترجمة
+struct UserError : runtime_error { using runtime_error::runtime_error; };
 
 // ---------- القيم: عدد صحيح أو عشري أو نص أو لا شيء ----------
 struct Stmt;
@@ -199,6 +206,14 @@ double parseReal(const string& s) {
     return d;
 }
 
+long long wholeText(const string& s) {
+    errno = 0;
+    long long n = strtoll(s.c_str(), nullptr, 10);
+    if (errno == ERANGE || n > 9000000000000000000LL || n < -9000000000000000000LL)
+        throw runtime_error("number too large");
+    return n;
+}
+
 long long toWhole(double d) {
     if (!(fabs(d) <= 9e18)) throw runtime_error("number too large");
     return (long long)d;
@@ -216,6 +231,27 @@ Value calculate(const string& op, const Value& x, const Value& y) {
     }
     if (op == "+" && x.type == Value::TEXT && y.type == Value::TEXT)
         return Value(x.text + y.text);                     // دمج نصين
+    if (op == "*") {                                   // تكرار نص أو قائمة: "ab" * 3
+        bool left = x.type == Value::TEXT || x.type == Value::LIST;
+        const Value& seq = left ? x : y;
+        if (seq.type == Value::TEXT || seq.type == Value::LIST) {
+            long long n = max(0LL, (left ? y : x).asNumber());
+            size_t size = seq.type == Value::TEXT ? seq.text.size() : seq.items->size();
+            if (size && n > (long long)(100000 / size))
+                throw runtime_error(seq.type == Value::TEXT ? "text too large" : "list too large");
+            if (!size) n = 0;
+            if (seq.type == Value::TEXT) {
+                string r;
+                for (long long k = 0; k < n; k++) r += seq.text;
+                return Value(r);
+            }
+            vector<Value> all;
+            for (long long k = 0; k < n; k++) all.insert(all.end(), seq.items->begin(), seq.items->end());
+            Value r = Value::List(all);
+            r.frozen = seq.frozen;
+            return r;
+        }
+    }
     double a = x.asReal(), b = y.asReal();
     bool whole = x.isWhole() && y.isWhole();
     if ((op == "/" || op == "//" || op == "%") && b == 0) throw runtime_error("division by zero");
@@ -734,7 +770,7 @@ struct Parser {
         }
         if (s[0] == '"' || s[0] == '\'') return constant(Value(unquote(s)));
         if (isdigit((unsigned char)s[0]))
-            return constant(s.find('.') == string::npos ? Value(stoll(s)) : Value::Real(stod(s)));
+            return constant(s.find('.') == string::npos ? Value(wholeText(s)) : Value::Real(stod(s)));
         if (peek() == "(" && builtins.count(s)) {
             vector<E> args = arguments();
             for (const E& a : args)
@@ -755,7 +791,16 @@ struct Parser {
         s->op = "=";
         s->name = name("variable");
         while (peek() == "[" || peek() == ".") {
-            if (next() == "[") { s->args.push_back(expression()); expect("]"); }
+            if (next() == "[") {
+                E from = peek() == ":" ? constant(Value()) : expression();
+                if (accept(":")) {                   // a[i:j] = ...
+                    E to = peek() == ":" || peek() == "]" ? constant(Value()) : expression();
+                    E step = constant(Value());
+                    if (accept(":") && peek() != "]") step = expression();
+                    s->args.push_back(make("part", "", {from, to, step}));
+                } else s->args.push_back(from);
+                expect("]");
+            }
             else s->args.push_back(make("field", this->name("attribute")));
         }
         return s;
@@ -783,7 +828,7 @@ bool isBlank(const string& line) {
     return n == line.size() || line[n] == '#' || line[n] == '\r';
 }
 
-struct Context { bool loop, func; };
+struct Context { bool loop, func, cls = false; };
 
 // يحول الأسطر كلها إلى شجرة قبل تنفيذ أي شيء
 struct Program {
@@ -912,7 +957,7 @@ struct Program {
         if (first == "def") {
             p.pos++;
             s->name = p.name("function");
-            if (builtins.count(s->name)) throw runtime_error("invalid function name");
+            if (!context.cls && builtins.count(s->name)) throw runtime_error("invalid function name");
             p.expect("(");
             while (p.peek() != ")") {
                 s->params.push_back(p.name("parameter"));
@@ -931,7 +976,7 @@ struct Program {
             p.pos++;
             s->name = p.name("class");
             if (p.accept("(")) { s->op = p.name("parent class"); p.expect(")"); }
-            s->body = body(p, line, indent, Context{false, false});
+            s->body = body(p, line, indent, Context{false, false, true});
             for (const S& method : s->body) {
                 at(method->line);
                 if (method->kind != "def") throw runtime_error("a class can contain only def");
@@ -1035,7 +1080,7 @@ Value builtin(const string& name, const vector<Value>& a) {
         return Value(source.stem().string());
     }
     if (name == "file_exists") return Value::Bool((bool)ifstream(a[0].show()));
-    if (name == "error") throw runtime_error(a[0].show());
+    if (name == "error") throw UserError(a[0].show());
     if (name == "random") {
         static mt19937 engine(random_device{}());
         return Value::Real(uniform_real_distribution<double>(0.0, 1.0)(engine));
@@ -1147,6 +1192,249 @@ Value builtin(const string& name, const vector<Value>& a) {
     return Value::Real(r);
 }
 
+// ---------- رسائل الأخطاء بالعربية ----------
+// العربية في PristernIDLE وLinux، والإنجليزية في نافذة cmd لأنها لا ترسم الحروف العربية
+bool arabic() {
+    const char* wanted = getenv("PRISTERN_LANG");
+    if (wanted && string(wanted) == "ar") return true;
+    if (wanted && string(wanted) == "en") return false;
+#ifdef _WIN32
+    return !_isatty(_fileno(stdout));
+#else
+    return true;
+#endif
+}
+
+string translated(const string& message) {
+    static const char* table[][2] = {
+        {"invalid or too complex pattern", "نمط غير صحيح أو معقد جدًا"},
+        {"cannot do this with the file: {}", "تعذر تنفيذ العملية على الملف: {}"},
+        {"extra {} without {}", "قوس {} زائد بلا قوس فتح"},
+        {"expected {} but found {}", "المطلوب {} لكن وُجد {}"},
+        {"expected {} to close {}", "المطلوب {} لإغلاق القوس {}"},
+        {"expected } to close { in f-string", "المطلوب } لإغلاق القوس { داخل f"},
+        {"expected {} values to unpack, got {}", "المطلوب {} من القيم للتفكيك، والموجود {}"},
+        {"expected an indented block", "المطلوب كتلة بمسافة بادئة"},
+        {"expected a whole number", "المطلوب عدد صحيح"},
+        {"expected a number", "المطلوب عدد"},
+        {"expected a widget or a layout", "المطلوب عنصر أو تخطيط"},
+        {"expected {}", "المطلوب {}"},
+        {"math error or number too large", "خطأ حسابي أو عدد كبير جدًا"},
+        {"list too large", "القائمة كبيرة جدًا"},
+        {"a key must be a text or a whole number", "المفتاح يجب أن يكون نصًا أو عددًا صحيحًا"},
+        {"key not found: {}", "المفتاح غير موجود: {}"},
+        {"dictionary too large", "القاموس كبير جدًا"},
+        {"index out of range", "الفهرس خارج النطاق"},
+        {"not a number: {}", "النص ليس عددًا: {}"},
+        {"number too large", "العدد كبير جدًا"},
+        {"cannot join a tuple with a list", "لا يمكن جمع صف مع قائمة"},
+        {"division by zero", "القسمة على صفر"},
+        {"missing closing quote", "علامة اقتباس غير مغلقة"},
+        {"unknown character {}", "رمز غير معروف: {}"},
+        {"use == to compare, not =", "للمقارنة استخدم == وليس ="},
+        {"unexpected text after ptprint(...)", "رمز غير متوقع بعد ptprint"},
+        {"unexpected {}", "رمز غير متوقع: {}"},
+        {"invalid attribute name", "اسم الحقل غير صالح"},
+        {"invalid update", "تحديث غير صالح"},
+        {"invalid function name", "اسم دالة غير صالح"},
+        {"invalid int text", "النص ليس عددًا صحيحًا"},
+        {"invalid JSON", "نص JSON غير صحيح"},
+        {"invalid character in the address", "رمز غير صالح في العنوان"},
+        {"invalid {} name", "{} غير صالح"},
+        {"a parameter without default cannot follow one with default", "معامل بلا قيمة افتراضية لا يأتي بعد معامل له قيمة"},
+        {"repeated argument {}", "قيمة مسماة مكررة: {}"},
+        {"a value without a name cannot follow a named one", "لا تأتي قيمة بلا اسم بعد قيمة مسماة"},
+        {"single } in f-string, write }}", "قوس } وحيد داخل f، اكتب }}"},
+        {"empty { } in f-string", "قوسان { } فارغان داخل f"},
+        {"a value is missing after {}", "تنقص قيمة بعد {}"},
+        {"a value is missing before {}", "تنقص قيمة قبل {}"},
+        {"{} does not take named arguments", "{} لا تقبل قيمًا مسماة"},
+        {"wrong number of arguments for {}", "عدد القيم غير صحيح للدالة {}"},
+        {"indentation error", "خطأ في المسافات البادئة"},
+        {"for needs 3 parts", "for تحتاج إلى ثلاثة أجزاء"},
+        {"except without try", "except بلا try"},
+        {"finally without try", "finally بلا try"},
+        {"try needs except", "try تحتاج إلى except"},
+        {"class must be at the top level", "class يكتب في المستوى الرئيسي فقط"},
+        {"a class can contain only def", "الصنف يحتوي على def فقط"},
+        {"a method needs self", "الطريقة تحتاج إلى self"},
+        {"import is not allowed inside a function", "import غير مسموح داخل دالة"},
+        {"{} outside a loop", "{} خارج حلقة"},
+        {"return outside a function", "return خارج دالة"},
+        {"global works only inside a function", "global تعمل داخل دالة فقط"},
+        {"write import install first", "اكتب import install أولًا"},
+        {"cannot open file {}", "تعذر فتح الملف {}"},
+        {"cannot write file {}", "تعذر الكتابة في الملف {}"},
+        {"no input", "لا توجد مدخلات"},
+        {"{} needs a file name", "{} تحتاج إلى اسم ملف"},
+        {"file too large", "الملف كبير جدًا"},
+        {"sum needs a list", "sum تحتاج إلى قائمة"},
+        {"len needs a text", "len تحتاج إلى نص أو قائمة"},
+        {"{} of an empty list", "القائمة فارغة"},
+        {"factorial takes 0 to 20", "factorial من 0 إلى 20"},
+        {"round digits must be 0 to 15", "منازل round من 0 إلى 15"},
+        {"log base cannot be 1", "أساس log لا يمكن أن يكون 1"},
+        {"this file is not open for reading", "هذا الملف ليس مفتوحًا للقراءة"},
+        {"this file is not open for writing", "هذا الملف ليس مفتوحًا للكتابة"},
+        {"for needs a list, a text or a dictionary", "for تحتاج إلى قائمة أو نص أو قاموس"},
+        {"cannot unpack this value", "لا يمكن تفكيك هذه القيمة"},
+        {"range step cannot be zero", "خطوة range لا تكون صفرًا"},
+        {"only lists and texts can be sliced", "التقطيع للقوائم والنصوص فقط"},
+        {"slice step cannot be zero", "خطوة التقطيع لا تكون صفرًا"},
+        {"a slice can only be set with =", "المقطع يغير بعلامة = فقط"},
+        {"only list slices can be changed", "يمكن تغيير مقاطع القوائم فقط"},
+        {"a slice needs a list of values", "المقطع يحتاج إلى قائمة قيم"},
+        {"this slice needs {} values", "هذا المقطع يحتاج إلى {} من القيم"},
+        {"join needs texts", "join تحتاج إلى نصوص"},
+        {"find needs texts", "find تحتاج إلى نصوص"},
+        {"{} needs texts", "{} تحتاج إلى نصوص"},
+        {"text too large", "النص طويل جدًا"},
+        {"split separator cannot be empty", "فاصل split لا يمكن أن يكون فارغًا"},
+        {"replace cannot search for an empty text", "replace لا تبحث عن نص فارغ"},
+        {"unknown method or wrong arguments: {}", "طريقة غير معروفة أو قيم غير صحيحة: {}"},
+        {"unknown method {}", "طريقة غير معروفة: {}"},
+        {"too much recursion", "استدعاء ذاتي أعمق من اللازم"},
+        {"{} has no parameter {}", "{} ليس لها معامل {}"},
+        {"two values for {}", "قيمتان للمعامل {}"},
+        {"data too deeply nested", "البيانات متداخلة كثيرًا"},
+        {"this value cannot be written as JSON", "لا يمكن تحويل هذه القيمة إلى JSON"},
+        {"unsupported or damaged image (use PNG, JPG or BMP)", "صورة تالفة أو غير مدعومة (استخدم PNG أو JPG أو BMP)"},
+        {"image size must be 1 to 8000", "أبعاد الصورة من 1 إلى 8000"},
+        {"only gray and color JPG images are supported", "تدعم صور JPG الرمادية والملونة فقط"},
+        {"size must be 1 to 8000", "الأبعاد من 1 إلى 8000"},
+        {"the angle must be 90, 180 or 270", "الزاوية 90 أو 180 أو 270"},
+        {"flip takes 1 (left to right) or 0 (top to bottom)", "flip تأخذ 1 (أفقي) أو 0 (رأسي)"},
+        {"the crop is outside the image", "منطقة القص خارج الصورة"},
+        {"the address must start with http:// or https://", "العنوان يجب أن يبدأ بـ http:// أو https://"},
+        {"cannot download the address", "تعذر تنزيل العنوان"},
+        {"the page is too large", "الصفحة كبيرة جدًا"},
+        {"sleep takes 0 to 60 seconds", "sleep من 0 إلى 60 ثانية"},
+        {"from_json needs a text", "from_json تحتاج إلى نص"},
+        {"too many widgets", "العناصر كثيرة جدًا"},
+        {"pass a function name without ( )", "المطلوب اسم دالة دون قوسين"},
+        {"pass your own function name without ( )", "المطلوب اسم دالة من برنامجك دون قوسين"},
+        {"the function {} must take {} values", "عدد معاملات الدالة {} يجب أن يكون {}"},
+        {"cannot save data", "تعذر حفظ البيانات"},
+        {"BoxLayout takes \"vertical\" or \"horizontal\"", "BoxLayout تأخذ \"vertical\" أو \"horizontal\""},
+        {"the widget was already added", "العنصر مضاف من قبل"},
+        {"a layout cannot contain itself", "لا يمكن وضع التخطيط داخل نفسه"},
+        {"{} needs a window first: {}", "{} يحتاج إلى نافذة أولًا: {}"},
+        {"screen size must be 50 to 800", "أبعاد الشاشة من 50 إلى 800"},
+        {"keys are: left right up down space", "المفاتيح المتاحة: left right up down space"},
+        {"this value is not a function", "هذه القيمة ليست دالة"},
+        {"write open(name, mode)", "اكتب: open(name, mode)"},
+        {"the mode must be r, w or a", "النمط يجب أن يكون r أو w أو a"},
+        {"unknown function {}", "دالة غير معروفة: {}"},
+        {"undefined or unexpected: {}", "غير معرّف: {}"},
+        {"super works only inside a method of a child class", "super تعمل داخل طريقة في صنف ابن فقط"},
+        {"unknown attribute {}", "حقل غير معروف: {}"},
+        {"only objects have attributes", "الحقول للكائنات فقط"},
+        {"sort has no parameter {}", "sort ليس لها معامل {}"},
+        {"cannot compare different types", "لا يمكن مقارنة نوعين مختلفين"},
+        {"{} does not work on this value", "{} لا تعمل على هذه القيمة"},
+        {"a tuple cannot be changed", "الصف (tuple) لا يتغير"},
+        {"the value is not in the list", "القيمة غير موجودة في القائمة"},
+        {"in needs a list, a dictionary or a text", "in تحتاج إلى قائمة أو قاموس أو نص"},
+        {"this value cannot be indexed", "لا يمكن فهرسة هذه القيمة"},
+        {"{} is not defined, use let", "{} غير معرّف، استخدم let"},
+        {"only the text of a widget can be changed", "يمكن تغيير نص العنصر فقط"},
+        {"only list and dictionary items can be changed", "يمكن تغيير عناصر القوائم والقواميس فقط"},
+        {"{} windows need PristernIDLE.exe: open the file there and press F5", "نوافذ {} تحتاج إلى PristernIDLE.exe: افتح الملف فيه واضغط F5"},
+        {"cannot find module {}", "الوحدة غير موجودة: {}"},
+        {"{} already exists, use {} = ...", "{} موجود مسبقًا، استخدم {} = ..."},
+        {"{} already exists", "{} موجود مسبقًا"},
+        {"unknown parent class {}", "الصنف الأب غير معروف: {}"},
+        {"a class cannot inherit itself", "الصنف لا يرث من نفسه"},
+        {"{} is already a local variable", "{} متغير محلي من قبل"},
+        {"raise needs a message", "raise تحتاج إلى رسالة"},
+        {"with needs open(...)", "with تحتاج إلى open(...)"},
+    };
+    for (const auto& row : table) {
+        // القالب فيه {} مكان الأجزاء المتغيرة
+        string from = row[0];
+        vector<string> pieces, found;
+        for (size_t at = 0;;) {
+            size_t hole = from.find("{}", at);
+            pieces.push_back(from.substr(at, hole == string::npos ? string::npos : hole - at));
+            if (hole == string::npos) break;
+            at = hole + 2;
+        }
+        if (message.compare(0, pieces[0].size(), pieces[0]) != 0) continue;
+        size_t at = pieces[0].size(), k = 1;
+        for (; k < pieces.size(); k++) {
+            size_t next = pieces[k].empty() ? (k + 1 == pieces.size() ? message.size() : string::npos)
+                                            : message.find(pieces[k], at);
+            if (next == string::npos) break;
+            found.push_back(message.substr(at, next - at));
+            at = next + pieces[k].size();
+        }
+        if (k < pieces.size() || at != message.size()) continue;
+        string result = row[1];
+        size_t place = 0;
+        for (const string& part : found) {
+            place = result.find("{}", place);
+            if (place == string::npos) break;
+            result.replace(place, 2, part);
+            place += part.size();
+        }
+        return result;
+    }
+    return message;
+}
+
+string messageOf(const exception& e) {
+    return arabic() && !dynamic_cast<const UserError*>(&e) ? translated(e.what()) : string(e.what());
+}
+
+string arabicHint(const string& m) {
+    static const char* hints[][2] = {
+        {"دالة غير معروفة: print", "الطباعة في Pristern تكون بالأمر ptprint(...)"},
+        {"دالة غير معروفة", "عرّف الدالة بـ def قبل استدعائها، وتأكد من كتابة اسمها."},
+        {"موجود مسبقًا", "استخدم let عند الإنشاء فقط، وللتغيير اكتب: name = value"},
+        {"غير معرّف", "أنشئ المتغير أولًا: let name = value ، وتأكد من كتابة اسمه."},
+        {"المطلوب :", "أسطر if و elif و else و while و for و def تنتهي بـ :"},
+        {"المطلوب (", "ضع القوسين ( ) بعد if و while و for و ptprint."},
+        {"المطلوب )", "كل قوس ( يحتاج إلى قوس إغلاق )."},
+        {"المطلوب ]", "كل قوس [ يحتاج إلى قوس إغلاق ]."},
+        {"المطلوب ,", "افصل بين القيم بفاصلة."},
+        {"كتلة بمسافة", "بعد السطر المنتهي بـ : ابدأ السطر التالي بأربع مسافات."},
+        {"المسافات البادئة", "أسطر الكتلة الواحدة تبدأ بالعدد نفسه من المسافات."},
+        {"القسمة على صفر", "افحص المقسوم عليه أولًا: if (b != 0):"},
+        {"اقتباس", "النص يبدأ وينتهي بعلامة الاقتباس نفسها."},
+        {"رمز غير معروف", "احذف هذا الرمز، فاللغة لا تستخدمه."},
+        {"خارج النطاق", "الفهرس يبدأ من 0 وينتهي عند len(list) - 1."},
+        {"عدد القيم", "مرّر للدالة العدد الذي تنتظره من القيم."},
+        {"المطلوب عدد", "هنا يلزم عدد، ويمكن تحويل النص بـ int(x) أو float(x)."},
+        {"نوعين مختلفين", "قارن عددًا بعدد أو نصًا بنص."},
+        {"حقل غير معروف", "أنشئه أولًا داخل init هكذا: self.name = value"},
+        {"super تعمل", "اكتب super().name() داخل طريقة في class Child(Parent)."},
+        {"الصنف الأب", "اكتب الصنف الأب قبل الصنف الابن."},
+        {"تحتاج إلى self", "أول معامل في الطريقة هو self: def bark(self):"},
+        {"طريقة غير معروفة", "تأكد من اسم الطريقة داخل الصنف."},
+        {"لا يتغير", "الصف ثابت. استخدم قائمة [ ] إن أردت تغييره."},
+        {"للتفكيك", "عدد الأسماء يجب أن يساوي عدد القيم."},
+        {"مسماة", "اكتب القيم بالترتيب دون name=."},
+        {"تحتاج إلى except", "بعد كتلة try اكتب except: بنفس المسافة."},
+        {"except بلا try", "تأتي except مباشرة بعد كتلة try."},
+        {"داخل f", "اكتب القيم هكذا: f\"Score: {score}\""},
+        {"المفتاح غير موجود", "افحصه أولًا: if (key in d): أو استخدم d.get(key, default)"},
+        {"وليس =", "علامة = واحدة للتخزين، و == للمقارنة."},
+        {"زائد", "احذف القوس الزائد أو أضف قوس الفتح."},
+        {"تنقص قيمة", "اكتب هناك عددًا أو نصًا أو متغيرًا."},
+        {"خارج حلقة", "break و continue تعملان داخل for أو while فقط."},
+        {"استدعاء ذاتي", "تأكد أن للدالة شرطًا يوقف استدعاء نفسها."},
+        {"لا نهائية", "تأكد أن قيمة الشرط تتغير داخل الحلقة، مثل i++"},
+        {"غير مكتمل", "ينقص شيء في آخر السطر."},
+        {"غير متوقع", "احذف الزيادة، أو اكتب كل أمر في سطر مستقل."},
+        {"غير صالح", "الاسم يبدأ بحرف إنجليزي ولا يكون من كلمات اللغة."},
+        {"تعذر فتح الملف", "تأكد من اسم الملف، وأنه في مجلد البرنامج."},
+        {"الوحدة غير موجودة", "ملف name.ptn يجب أن يكون في المجلد نفسه."},
+    };
+    for (const auto& h : hints)
+        if (m.find(h[0]) != string::npos) return h[1];
+    return "راجع كتابة هذا السطر.";
+}
+
 typedef vector<pair<string, Value>> Named;
 // القيم المرتبة، وتجمع المسماة منها في named
 vector<Value> evaluateArgs(const vector<E>& list, Named& named, size_t from = 0) {
@@ -1233,6 +1521,36 @@ Value slice(const Value& source, const Value& from, const Value& to, const Value
     return r;
 }
 
+void setSlice(Value& target, const Value& from, const Value& to, const Value& step, const Value& source) {
+    if (target.type != Value::LIST) throw runtime_error("only list slices can be changed");
+    if (target.frozen) throw runtime_error("a tuple cannot be changed");
+    if (source.type != Value::LIST && source.type != Value::TEXT && source.type != Value::DICT)
+        throw runtime_error("a slice needs a list of values");
+    vector<Value> values = itemsOf(source);              // نسخة، فقد تكون القائمة نفسها
+    long long n = (long long)target.items->size(), s = step.type == Value::NONE ? 1 : step.asNumber();
+    if (!s) throw runtime_error("slice step cannot be zero");
+    s = max(-1000000LL, min(1000000LL, s));
+    auto edge = [&](const Value& v, long long missing) {
+        if (v.type == Value::NONE) return missing;
+        long long k = v.asNumber();
+        if (k < 0) k = max(k + n, s < 0 ? -1LL : 0LL);
+        return min(k, s < 0 ? n - 1 : n);
+    };
+    long long a = edge(from, s < 0 ? n - 1 : 0), b = edge(to, s < 0 ? -1 : n);
+    if (s == 1) {
+        b = max(a, b);
+        if (target.items->size() - (b - a) + values.size() > 100000) throw runtime_error("list too large");
+        target.items->erase(target.items->begin() + a, target.items->begin() + b);
+        target.items->insert(target.items->begin() + a, values.begin(), values.end());
+        return;
+    }
+    vector<long long> places;
+    for (long long k = a; s > 0 ? k < b : k > b; k += s) places.push_back(k);
+    if (places.size() != values.size())
+        throw runtime_error("this slice needs " + to_string(places.size()) + " values");
+    for (size_t k = 0; k < places.size(); k++) (*target.items)[(size_t)places[k]] = values[k];
+}
+
 // دوال النصوص: upper lower split replace strip find join
 Value textMethod(const string& s, const string& method, const vector<Value>& a) {
     if (method == "join" && a.size() == 1) {
@@ -1275,6 +1593,23 @@ Value textMethod(const string& s, const string& method, const vector<Value>& a) 
         for (size_t k = from; k < to; k++) r += letters[k].text;
         return Value(r);
     }
+    if ((method == "startswith" || method == "endswith") && a.size() == 1) {
+        if (a[0].type != Value::TEXT) throw runtime_error(method + " needs texts");
+        const string& part = a[0].text;
+        bool ok = part.size() <= s.size() &&
+                  s.compare(method == "startswith" ? 0 : s.size() - part.size(), part.size(), part) == 0;
+        return Value::Bool(ok);
+    }
+    if (method == "count" && a.size() == 1) {
+        if (a[0].type != Value::TEXT) throw runtime_error("count needs texts");
+        const string& part = a[0].text;
+        if (part.empty()) return Value((long long)characters(s).size() + 1);
+        long long n = 0;
+        for (size_t at = s.find(part); at != string::npos; at = s.find(part, at + part.size())) n++;
+        return Value(n);
+    }
+    if (method == "isdigit" && a.empty())
+        return Value::Bool(!s.empty() && s.find_first_not_of("0123456789") == string::npos);
     if ((method == "upper" || method == "lower") && a.empty()) {
         string r = s;
         for (char& c : r)
@@ -2210,14 +2545,55 @@ Image filtered(const Image& source, bool edges) {
 }
 
 Value imageCall(const string& name, const vector<Value>& a) {
-    size_t count = name == "cv_size" ? 1 : name == "cv_resize" ? 4 : 2;
+    size_t count = name == "cv_size" ? 1 : name == "cv_resize" ? 4 : name == "cv_crop" ? 6
+        : name == "cv_flip" || name == "cv_rotate" || name == "cv_threshold" || name == "cv_brightness" ? 3 : 2;
     if (a.size() != count) throw runtime_error("wrong number of arguments for " + name);
     Image image = loadImage(a[0]);
     if (name == "cv_size") return Value::List({Value((long long)image.w), Value((long long)image.h)});
     if (name == "cv_gray") saveImage(gray(image), a[1]);
     else if (name == "cv_edges") saveImage(filtered(image, true), a[1]);
     else if (name == "cv_blur") saveImage(filtered(image, false), a[1]);
-    else {
+    else if (name == "cv_invert") {
+        for (auto& v : image.p) v = (unsigned char)(255 - v);
+        saveImage(image, a[1]);
+    } else if (name == "cv_brightness") {
+        long long add = max(-255LL, min(255LL, a[2].asNumber()));
+        for (auto& v : image.p) v = (unsigned char)max(0LL, min(255LL, v + add));
+        saveImage(image, a[1]);
+    } else if (name == "cv_threshold") {
+        long long limit = a[2].asNumber();
+        Image out = gray(image);
+        for (auto& v : out.p) v = v > limit ? 255 : 0;
+        saveImage(out, a[1]);
+    } else if (name == "cv_flip" || name == "cv_rotate") {
+        bool turning = name == "cv_rotate";
+        long long mode = a[2].asNumber();            // flip: 1 أفقي، 0 رأسي. rotate: مع عقارب الساعة
+        if (turning && mode != 90 && mode != 180 && mode != 270) throw runtime_error("the angle must be 90, 180 or 270");
+        if (!turning && mode != 0 && mode != 1) throw runtime_error("flip takes 1 (left to right) or 0 (top to bottom)");
+        bool swap = turning && mode != 180;
+        Image out{swap ? image.h : image.w, swap ? image.w : image.h, vector<unsigned char>(image.p.size())};
+        for (int y = 0; y < out.h; y++)
+            for (int x = 0; x < out.w; x++) {
+                int sx = x, sy = y;
+                if (!turning) { if (mode) sx = image.w - 1 - x; else sy = image.h - 1 - y; }
+                else if (mode == 180) { sx = image.w - 1 - x; sy = image.h - 1 - y; }
+                else if (mode == 90) { sx = y; sy = image.h - 1 - x; }
+                else { sx = image.w - 1 - y; sy = x; }
+                for (int c = 0; c < 3; c++)
+                    out.p[((size_t)y * out.w + x) * 3 + c] = image.p[((size_t)sy * image.w + sx) * 3 + c];
+            }
+        saveImage(out, a[1]);
+    } else if (name == "cv_crop") {
+        long long x0 = a[2].asNumber(), y0 = a[3].asNumber(), w = a[4].asNumber(), h = a[5].asNumber();
+        if (x0 < 0 || y0 < 0 || w < 1 || h < 1 || x0 >= image.w || y0 >= image.h || w > image.w - x0 || h > image.h - y0)
+            throw runtime_error("the crop is outside the image");
+        Image out{(int)w, (int)h, vector<unsigned char>((size_t)(w * h) * 3)};
+        for (long long y = 0; y < h; y++)
+            copy_n(&image.p[((y0 + y) * image.w + x0) * 3], w * 3, &out.p[y * w * 3]);
+        saveImage(out, a[1]);
+    } else if (name != "cv_resize") {
+        throw runtime_error("unknown function " + name);
+    } else {
         long long w = a[2].asNumber(), h = a[3].asNumber();
         if (w < 1 || h < 1 || w > 8000 || h > 8000) throw runtime_error("size must be 1 to 8000");
         Image out{(int)w, (int)h, vector<unsigned char>((size_t)(w * h) * 3)};
@@ -2230,8 +2606,124 @@ Value imageCall(const string& name, const vector<Value>& a) {
     return Value::Bool(true);
 }
 
+// ---------- مكتبة re: نحول UTF-8 إلى حروف كاملة حتى تعمل مع العربية ----------
+wstring wide(const string& s, size_t limit) {
+    wstring out;
+    for (size_t i = 0; i < s.size();) {
+        unsigned c = (unsigned char)s[i++];
+        int more = c >= 0xF0 ? 3 : c >= 0xE0 ? 2 : c >= 0xC0 ? 1 : 0;
+        if (more) c &= 0x3F >> more;
+        while (more-- && i < s.size()) c = (c << 6) | ((unsigned char)s[i++] & 0x3F);
+        if (c > 0xFFFF && sizeof(wchar_t) == 2) {
+            out += (wchar_t)(0xD800 + ((c - 0x10000) >> 10));
+            c = 0xDC00 + ((c - 0x10000) & 0x3FF);
+        }
+        out += (wchar_t)c;
+        if (out.size() > limit) throw runtime_error("text too large");
+    }
+    return out;
+}
+
+string narrow(const wstring& s) {
+    string out;
+    for (size_t i = 0; i < s.size(); i++) {
+        unsigned c = s[i];
+        if (c >= 0xD800 && c < 0xDC00 && i + 1 < s.size()) c = 0x10000 + ((c - 0xD800) << 10) + (s[++i] - 0xDC00);
+        if (c < 0x80) out += (char)c;
+        else {
+            int more = c < 0x800 ? 1 : c < 0x10000 ? 2 : 3;
+            out += (char)(((0xFF00 >> (more + 1)) & 0xFF) | (c >> (6 * more)));
+            while (more--) out += (char)(0x80 | ((c >> (6 * more)) & 0x3F));
+        }
+    }
+    return out;
+}
+
+Value regexCall(const string& name, const vector<Value>& a) {
+    for (const Value& v : a)
+        if (v.type != Value::TEXT) throw runtime_error(name + " needs texts");
+    wstring text = wide(a.back().text, 10000);
+    try {
+        wregex pattern(wide(a[0].text, 500));
+        if (name == "re_test") return Value::Bool(regex_search(text, pattern));
+        auto part = [](const wssub_match& m) { return Value(narrow(m.str())); };
+        if (name == "re_find") {
+            wsmatch m;
+            vector<Value> groups;
+            if (regex_search(text, m, pattern))
+                for (size_t k = 0; k < m.size(); k++) groups.push_back(part(m[k]));
+            return Value::List(groups);
+        }
+        if (name == "re_sub") {
+            wstring given = wide(a[1].text, 10000), format;       // \1 تصبح $1
+            for (size_t k = 0; k < given.size(); k++) {
+                if (given[k] == L'\\' && k + 1 < given.size() && given[k + 1] >= L'0' && given[k + 1] <= L'9') format += L'$';
+                else if (given[k] == L'$') format += L"$$";
+                else format += given[k];
+            }
+            wstring result = regex_replace(text, pattern, format);
+            if (result.size() > 100000) throw runtime_error("text too large");
+            return Value(narrow(result));
+        }
+        vector<Value> out;
+        size_t after = 0;
+        for (wsregex_iterator it(text.begin(), text.end(), pattern), end; it != end; ++it) {
+            const wsmatch& m = *it;
+            if (name == "re_split") {
+                if (!m.length()) continue;
+                out.push_back(Value(narrow(text.substr(after, m.position() - after))));
+                after = m.position() + m.length();
+                for (size_t k = 1; k < m.size(); k++) out.push_back(part(m[k]));
+            } else if (m.size() <= 2) out.push_back(part(m[m.size() - 1]));
+            else {
+                vector<Value> groups;
+                for (size_t k = 1; k < m.size(); k++) groups.push_back(part(m[k]));
+                out.push_back(tupleOf(groups));
+            }
+        }
+        if (name == "re_split") out.push_back(Value(narrow(text.substr(after))));
+        return Value::List(out);
+    } catch (const regex_error&) {
+        throw runtime_error("invalid or too complex pattern");
+    }
+}
+
+// ---------- مكتبة os ----------
+Value osCall(const string& name, const vector<Value>& a) {
+    namespace fs = std::filesystem;
+    vector<fs::path> paths;
+    for (const Value& v : a) {
+        if (v.type != Value::TEXT || v.text.empty()) throw runtime_error(name + " needs a file name");
+        paths.push_back(fs::u8path(v.text));
+    }
+    try {
+        if (name == "getcwd") return Value(fs::current_path().u8string());
+        if (name == "path_join") return Value((paths[0] / paths[1]).generic_u8string());
+        if (name == "path_exists") return Value::Bool(fs::exists(paths[0]));
+        if (name == "is_dir") return Value::Bool(fs::is_directory(paths[0]));
+        if (name == "file_size") return Value((long long)fs::file_size(paths[0]));
+        if (name == "mkdir") { fs::create_directories(paths[0]); return Value(); }
+        if (name == "rename_file") { fs::rename(paths[0], paths[1]); return Value(); }
+        if (name == "remove_file") {            // ملف أو مجلد فارغ فقط
+            if (!fs::remove(paths[0])) throw runtime_error("cannot open file " + a[0].text);
+            return Value();
+        }
+        vector<string> names;
+        for (const auto& entry : fs::directory_iterator(paths[0])) {
+            names.push_back(entry.path().filename().u8string());
+            if (names.size() > 100000) throw runtime_error("list too large");
+        }
+        sort(names.begin(), names.end());
+        vector<Value> out;
+        for (const string& n : names) out.push_back(Value(n));
+        return Value::List(out);
+    } catch (const fs::filesystem_error&) {
+        throw runtime_error("cannot do this with the file: " + (a.empty() ? string(".") : a[0].text));
+    }
+}
+
 // ---------- الإنترنت لمكتبة requests (بأداة curl المدمجة في Windows) ----------
-Value httpGet(const Value& address) {
+Value httpGet(const Value& address, const Value* data = nullptr) {
     string url = address.show();
     if (url.rfind("http://", 0) != 0 && url.rfind("https://", 0) != 0)
         throw runtime_error("the address must start with http:// or https://");
@@ -2243,6 +2735,10 @@ Value httpGet(const Value& address) {
     // العنوان يكتب في ملف إعدادات حتى لا يصل إلى سطر الأوامر
     ofstream(folder / "config") << "url = \"" << url << "\"\noutput = \""
                                 << (folder / "body").generic_string() << "\"\n";
+    if (data) {                                  // البيانات في ملف أيضا
+        ofstream(folder / "data", ios::binary) << data->show();
+        ofstream(folder / "config", ios::app) << "data-binary = \"@" << (folder / "data").generic_string() << "\"\n";
+    }
     cout << flush;
     string command = "curl -sSfL --max-time 20 -K \"" + (folder / "config").string() + "\"";
     int status = system(command.c_str());
@@ -2284,6 +2780,18 @@ bool native(const string& name, const vector<Value>& a, Value& result) {
     } else if (name == "beep" && need("sound", 2)) {
         cout << '\a' << flush;
         result = Value();
+    } else if (name == "http_post" && need("requests", 2)) {
+        result = httpGet(a[0], &a[1]);
+    } else if ((name.compare(0, 3, "re_") == 0) && nativeModules.count("re") &&
+               (name == "re_test" || name == "re_find" || name == "re_findall" || name == "re_split" || name == "re_sub")) {
+        need("re", name == "re_sub" ? 3 : 2);
+        result = regexCall(name, a);
+    } else if (((name == "listdir" && need("os", 1)) || (name == "mkdir" && need("os", 1)) ||
+                (name == "remove_file" && need("os", 1)) || (name == "rename_file" && need("os", 2)) ||
+                (name == "path_exists" && need("os", 1)) || (name == "is_dir" && need("os", 1)) ||
+                (name == "file_size" && need("os", 1)) || (name == "getcwd" && need("os", 0)) ||
+                (name == "path_join" && need("os", 2)))) {
+        result = osCall(name, a);
     } else if (name == "http_get" && need("requests", 1)) {
         result = httpGet(a[0]);
     } else if (name.rfind("cv_", 0) == 0 && nativeModules.count("opencv")) {
@@ -2648,6 +3156,36 @@ Value fileMethod(const Value& f, const string& method, const vector<Value>& a) {
     throw runtime_error("unknown method or wrong arguments: " + method);
 }
 
+// enumerate zip map filter: تعيد قوائم
+Value sequences(const string& name, const vector<Value>& a) {
+    auto need = [&](bool ok) { if (!ok) throw runtime_error("wrong number of arguments for " + name); };
+    vector<Value> out;
+    if (name == "enumerate") {
+        need(a.size() == 1 || a.size() == 2);
+        long long n = a.size() == 2 ? a[1].asNumber() : 0;
+        for (const Value& v : vector<Value>(itemsOf(a[0]))) out.push_back(tupleOf({Value(n++), v}));
+    } else if (name == "filter") {
+        need(a.size() == 2);
+        for (const Value& v : vector<Value>(itemsOf(a[1])))
+            if (apply(a[0], {v}).truth()) out.push_back(v);
+    } else {                                            // zip و map
+        size_t first = name == "map" ? 1 : 0;
+        need(a.size() > first);
+        vector<vector<Value>> lists;
+        size_t shortest = 100000;
+        for (size_t k = first; k < a.size(); k++) {
+            lists.push_back(itemsOf(a[k]));
+            shortest = min(shortest, lists.back().size());
+        }
+        for (size_t n = 0; n < shortest; n++) {
+            vector<Value> row;
+            for (const auto& list : lists) row.push_back(list[n]);
+            out.push_back(name == "map" ? ::apply(a[0], row) : tupleOf(row));
+        }
+    }
+    return Value::List(out);
+}
+
 Value call(const E& e) {
     Named named;
     Value* variable = findVariable(e->text);
@@ -2684,6 +3222,22 @@ Value call(const E& e) {
             return Value::List(out);
         }
         if (e->text == "open") { noNames(named, "open"); return openFile(args); }
+        if (e->text == "_plt_screen" && args.size() == 2) {      // نافذة الرسم لمكتبة matplotlib
+            if (!getenv("PRISTERN_GUI"))
+                throw runtime_error("matplotlib windows need PristernIDLE.exe: open the file there and press F5");
+            guiModules.insert("game");
+            Value screen;
+            guiCreate("Screen", args, screen);
+            return screen;
+        }
+        if (e->text == "is_list" && args.size() == 1) return Value::Bool(args[0].type == Value::LIST);
+        if (e->text == "is_dict" && args.size() == 1) return Value::Bool(args[0].type == Value::DICT);
+        if (e->text == "is_text" && args.size() == 1) return Value::Bool(args[0].type == Value::TEXT);
+        if (e->text == "is_number" && args.size() == 1) return Value::Bool(args[0].isNumeric());
+        if (e->text == "enumerate" || e->text == "zip" || e->text == "map" || e->text == "filter") {
+            noNames(named, e->text);
+            return sequences(e->text, args);
+        }
         Value result;
         static const set<string> guiNames = {"Window", "Label", "Button", "Entry", "Screen",
             "QApplication", "QWidget", "QLabel", "QPushButton", "QLineEdit", "QVBoxLayout", "QHBoxLayout",
@@ -2863,6 +3417,20 @@ Value evaluate(const E& e) {
             return Value();
         }
         noNames(named, method);
+        if (a.type == Value::LIST && (method == "index" || method == "count") && args.size() == 1) {
+            long long found = 0;
+            for (size_t n = 0; n < a.items->size(); n++) {
+                if (!equals((*a.items)[n], args[0])) continue;
+                if (method == "index") return Value((long long)n);
+                found++;
+            }
+            if (method == "index") throw runtime_error("the value is not in the list");
+            return Value(found);
+        }
+        if (a.type == Value::LIST && method == "reverse" && args.empty() && !a.frozen) {
+            reverse(a.items->begin(), a.items->end());
+            return Value();
+        }
         if (a.type == Value::TEXT) return textMethod(a.text, method, args);
         if (a.type == Value::DICT) {
             if (method == "keys" && args.empty()) return Value::List(*a.keys);
@@ -2954,8 +3522,16 @@ Value evaluate(const E& e) {
 void assign(const S& s) {
     if (!findVariable(s->name)) throw runtime_error(s->name + " is not defined, use let");
     vector<Value> steps;                     // الفهارس وأسماء الحقول بالترتيب
-    for (const E& a : s->args)
-        steps.push_back(a->kind == "field" ? Value(a->text) : evaluate(a));
+    E part;                                  // مقطع في آخر الهدف
+    vector<Value> limits;
+    for (size_t n = 0; n < s->args.size(); n++) {
+        const E& a = s->args[n];
+        if (a->kind == "part") {
+            if (n + 1 != s->args.size() || s->op != "=") throw runtime_error("a slice can only be set with =");
+            part = a;
+            limits = evaluateAll(a->kids);
+        } else steps.push_back(a->kind == "field" ? Value(a->text) : evaluate(a));
+    }
     Value v = evaluate(s->value);
     Value* target = findVariable(s->name);   // بعد الحساب لأن القائمة قد تتغير
     if (target->type == Value::OBJECT && !target->text.empty() && target->text[0] == '@' && !steps.empty()) {
@@ -2982,6 +3558,7 @@ void assign(const S& s) {
             throw runtime_error("only list and dictionary items can be changed");
         }
     }
+    if (part) { setSlice(*target, limits[0], limits[1], limits[2], v); return; }
     *target = s->op == "=" ? v : calculate(s->op.substr(0, s->op.size() - 1), *target, v);
 }
 
@@ -3008,106 +3585,2308 @@ Signal loopBody(const Block& body) {
 
 // المكتبات الجاهزة، مكتوبة بلغة Pristern
 const map<string, string> libraries = {
-    {"numpy", R"PTN(import lists
-def np_sum(a):
-    return sum(a)
-def np_mean(a):
+    {"statistics", R"PTN(def mean(a):
+    if (len(a) == 0):
+        error("mean needs values")
     return sum(a) / len(a)
-def np_std(a):
-    let m = np_mean(a)
-    let total = 0
-    for x in a:
-        total += (x - m) ** 2
-    return sqrt(total / len(a))
-def np_sort(a):
-    return sorted(a)
-def np_median(a):
-    let s = sorted(a)
+
+def median(a):
+    let s = [x for x in a]
+    s.sort()
     let n = len(s)
+    if (n == 0):
+        error("median needs values")
     if (n % 2 == 1):
         return s[n // 2]
     return (s[n // 2 - 1] + s[n // 2]) / 2
-def np_dot(a, b):
-    if (len(a) != len(b)):
-        error("the two lists must have the same length")
+
+def mode(a):
+    if (len(a) == 0):
+        error("mode needs values")
+    let best = a[0]
+    let times = 0
+    for x in a:
+        let c = a.count(x)
+        if (c > times):
+            best = x
+            times = c
+    return best
+
+def pvariance(a):
+    let m = mean(a)
+    return sum([(x - m) ** 2 for x in a]) / len(a)
+
+def variance(a):
+    if (len(a) < 2):
+        error("variance needs two values")
+    return pvariance(a) * len(a) / (len(a) - 1)
+
+def pstdev(a):
+    return sqrt(pvariance(a))
+
+def stdev(a):
+    return sqrt(variance(a))
+def fmean(a):
+    return mean(a)
+def geometric_mean(a):
     let total = 0
-    for (let i = 0, i < len(a), i++):
-        total += a[i] * b[i]
-    return total
+    for x in a:
+        if (x <= 0):
+            error("geometric_mean needs positive numbers")
+        total += log(x)
+    return e ** (total / len(a))
+def harmonic_mean(a):
+    let total = 0
+    for x in a:
+        if (x <= 0):
+            error("harmonic_mean needs positive numbers")
+        total += 1 / x
+    return len(a) / total
+def median_low(a):
+    let s = a[:]
+    s.sort()
+    return s[(len(s) - 1) // 2]
+def median_high(a):
+    let s = a[:]
+    s.sort()
+    return s[len(s) // 2]
+def multimode(a):
+    let out = []
+    let best = 0
+    for x in a:
+        let n = a.count(x)
+        if (n > best):
+            best = n
+            out = [x]
+        elif (n == best and x not in out):
+            out.append(x)
+    return out
+def quantiles(a, n=4):
+    let s = a[:]
+    s.sort()
+    let size = len(s)
+    if (size < 2):
+        error("quantiles needs two values")
+    let out = []
+    for i in range(1, n):
+        let j = i * (size + 1) // n
+        j = 1 if j < 1 else size - 1 if j > size - 1 else j
+        let delta = i * (size + 1) - j * n
+        out.append((s[j - 1] * (n - delta) + s[j] * delta) / n)
+    return out
+def covariance(x, y):
+    let mx = mean(x)
+    let my = mean(y)
+    let total = 0
+    for a, b in zip(x, y):
+        total += (a - mx) * (b - my)
+    return total / (len(x) - 1)
+def correlation(x, y):
+    return covariance(x, y) / (stdev(x) * stdev(y))
+def linear_regression(x, y):
+    let slope = covariance(x, y) / variance(x)
+    return (slope, mean(y) - slope * mean(x))
+)PTN"},
+    {"datetime", R"PTN(import time
+
+def date_parts(d):
+    let p = d[0:10].split("-")
+    return [int(p[0]), int(p[1]), int(p[2])]
+
+def _date_two(n):
+    if (n < 10):
+        return "0" + str(n)
+    return str(n)
+
+def make_date(y, m, d):
+    let text = str(y) + "-" + _date_two(m) + "-" + _date_two(d)
+    if (_date_text(_date_days(y, m, d)) != text):
+        error("invalid date: " + text)
+    return text
+
+def _date_days(y, m, d):
+    if (m <= 2):
+        y -= 1
+    let era = y // 400
+    let yoe = y - era * 400
+    let doy = (153 * ((m + 9) % 12) + 2) // 5 + d - 1
+    let doe = yoe * 365 + yoe // 4 - yoe // 100 + doy
+    return era * 146097 + doe - 719468
+
+def _date_text(z):
+    z += 719468
+    let era = z // 146097
+    let doe = z - era * 146097
+    let yoe = (doe - doe // 1460 + doe // 36524 - doe // 146096) // 365
+    let doy = doe - (365 * yoe + yoe // 4 - yoe // 100)
+    let mp = (5 * doy + 2) // 153
+    let d = doy - (153 * mp + 2) // 5 + 1
+    let m = mp + 3
+    if (mp >= 10):
+        m = mp - 9
+    let y = yoe + era * 400
+    if (m <= 2):
+        y += 1
+    return str(y) + "-" + _date_two(m) + "-" + _date_two(d)
+
+def _date_number(d):
+    let p = date_parts(d)
+    return _date_days(p[0], p[1], p[2])
+
+def add_days(d, n):
+    return _date_text(_date_number(d) + n)
+
+def days_between(a, b):
+    return _date_number(b) - _date_number(a)
+
+# 0 = Monday
+def weekday(d):
+    return (_date_number(d) + 3) % 7
+
+def day_name(d):
+    return ["Monday", "Tuesday", "Wednesday", "Thursday", "Friday", "Saturday", "Sunday"][weekday(d)]
+def is_leap(year):
+    return year % 4 == 0 and (year % 100 != 0 or year % 400 == 0)
+def days_in_month(year, month):
+    if (month < 1 or month > 12):
+        error("month must be 1 to 12")
+    if (month == 2):
+        return 29 if is_leap(year) else 28
+    return 30 if month in [4, 6, 9, 11] else 31
+def add_months(date, n):
+    let p = date.split("-")
+    let total = int(p[0]) * 12 + int(p[1]) - 1 + n
+    let year = total // 12
+    let month = total % 12 + 1
+    return make_date(year, month, min(int(p[2]), days_in_month(year, month)))
+def day_of_year(date):
+    return days_between(date[:4] + "-01-01", date) + 1
+def _date_month(n):
+    return ["January", "February", "March", "April", "May", "June", "July", "August", "September", "October", "November", "December"][n - 1]
+def _date_three(n):
+    let s = str(n)
+    return "0" * (3 - len(s)) + s
+def format_date(date, pattern="%d/%m/%Y"):
+    let p = date.split("-")
+    return pattern.replace("%Y", p[0]).replace("%m", p[1]).replace("%d", p[2]).replace("%A", day_name(date)).replace("%a", day_name(date)[:3]).replace("%B", _date_month(int(p[1]))).replace("%b", _date_month(int(p[1]))[:3]).replace("%j", _date_three(day_of_year(date)))
+)PTN"},
+    {"sqlite", R"PTN(# A small SQL subset stored in a JSON file. It is not the real SQLite.
+import json
+
+def sql_open(path):
+    let tables = {}
+    if (file_exists(path)):
+        tables = from_json(readfile(path))
+    return {"path": path, "tables": tables}
+
+def _sql_tokens(q):
+    let out = []
+    let i = 0
+    let n = len(q)
+    while (i < n):
+        let c = q[i]
+        if (c in " \t\n\r;"):
+            i++
+        elif (c == "'"):
+            let text = ""
+            i++
+            let closed = False
+            while (i < n and not closed):
+                if (q[i] != "'"):
+                    text += q[i]
+                    i++
+                elif (i + 1 < n and q[i + 1] == "'"):
+                    text += "'"
+                    i += 2
+                else:
+                    closed = True
+                    i++
+            if (not closed):
+                error("SQL: missing closing quote")
+            out.append(["text", text])
+        elif (c in "(),*?="):
+            out.append(["sign", c])
+            i++
+        elif (c in "<>!"):
+            let op = c
+            i++
+            if (i < n and q[i] in "=>"):
+                op += q[i]
+                i++
+            out.append(["sign", op])
+        else:
+            let word = ""
+            while (i < n and q[i] not in " \t\n\r;(),*?=<>!'"):
+                word += q[i]
+                i++
+            out.append(["word", word])
+    return out
+
+def _sql_peek(s):
+    if (s["pos"] >= len(s["tokens"])):
+        return ""
+    let t = s["tokens"][s["pos"]]
+    if (t[0] == "text"):
+        return "'"
+    return t[1].lower()
+
+def _sql_accept(s, word):
+    if (_sql_peek(s) == word):
+        s["pos"] += 1
+        return True
+    return False
+
+def _sql_expect(s, word):
+    if (not _sql_accept(s, word)):
+        error("SQL: expected " + word.upper())
+
+def _sql_name(s):
+    let p = s["pos"]
+    if (p >= len(s["tokens"]) or s["tokens"][p][0] != "word"):
+        error("SQL: expected a name")
+    s["pos"] += 1
+    return s["tokens"][p][1]
+
+def _sql_value(s):
+    let p = s["pos"]
+    if (p >= len(s["tokens"])):
+        error("SQL: expected a value")
+    let t = s["tokens"][p]
+    s["pos"] += 1
+    if (t[0] == "text"):
+        return t[1]
+    if (t[1] == "?"):
+        let k = s["used"]
+        if (k >= len(s["params"])):
+            error("SQL: not enough parameters")
+        s["used"] += 1
+        return s["params"][k]
+    let digits = t[1]
+    if (digits[0] == "-"):
+        digits = digits[1:]
+    if (not digits.replace(".", "").isdigit()):
+        error("SQL: put texts inside ' ': " + t[1])
+    if ("." in digits):
+        return float(t[1])
+    return int(t[1])
+
+def _sql_table(s, db):
+    let name = _sql_name(s)
+    if (name not in db["tables"]):
+        error("SQL: no such table: " + name)
+    return db["tables"][name]
+
+def _sql_column(table, name):
+    if (name not in table["columns"]):
+        error("SQL: no such column: " + name)
+    return name
+
+# conditions: groups joined by OR, each group joined by AND
+def _sql_where(s, table):
+    if (not _sql_accept(s, "where")):
+        return []
+    let groups = [[]]
+    while (True):
+        let column = _sql_column(table, _sql_name(s))
+        let op = _sql_peek(s)
+        if (op not in ["=", "!=", "<>", "<", ">", "<=", ">="]):
+            error("SQL: expected a comparison")
+        s["pos"] += 1
+        groups[-1].append([column, op, _sql_value(s)])
+        if (_sql_accept(s, "or")):
+            groups.append([])
+        elif (not _sql_accept(s, "and")):
+            break
+    return groups
+
+def _sql_test(row, c):
+    let a = row[c[0]]
+    let op = c[1]
+    if (op == "="):
+        return a == c[2]
+    if (op == "!=" or op == "<>"):
+        return a != c[2]
+    if (op == "<"):
+        return a < c[2]
+    if (op == ">"):
+        return a > c[2]
+    if (op == "<="):
+        return a <= c[2]
+    return a >= c[2]
+
+def _sql_match(row, groups):
+    if (len(groups) == 0):
+        return True
+    for group in groups:
+        let ok = True
+        for c in group:
+            if (not _sql_test(row, c)):
+                ok = False
+                break
+        if (ok):
+            return True
+    return False
+
+def _sql_end(s):
+    if (s["pos"] < len(s["tokens"])):
+        error("SQL: not supported near " + s["tokens"][s["pos"]][1])
+    if (s["used"] != len(s["params"])):
+        error("SQL: too many parameters")
+
+def _sql_save(db):
+    writefile(db["path"], to_json(db["tables"]))
+
+def _sql_select(s, db):
+    let wanted = []
+    let counting = False
+    if (_sql_accept(s, "count")):
+        _sql_expect(s, "(")
+        _sql_expect(s, "*")
+        _sql_expect(s, ")")
+        counting = True
+    elif (not _sql_accept(s, "*")):
+        wanted.append(_sql_name(s))
+        while (_sql_accept(s, ",")):
+            wanted.append(_sql_name(s))
+    _sql_expect(s, "from")
+    let table = _sql_table(s, db)
+    for name in wanted:
+        let checked = _sql_column(table, name)
+    let groups = _sql_where(s, table)
+    let order = ""
+    let down = False
+    if (_sql_accept(s, "order")):
+        _sql_expect(s, "by")
+        order = _sql_column(table, _sql_name(s))
+        if (_sql_accept(s, "desc")):
+            down = True
+        else:
+            let plain = _sql_accept(s, "asc")
+    let limit = -1
+    if (_sql_accept(s, "limit")):
+        limit = _sql_value(s)
+    _sql_end(s)
+    let rows = [r for r in table["rows"] if _sql_match(r, groups)]
+    if (counting):
+        return len(rows)
+    if (order != ""):
+        rows.sort(key=lambda r: r[order], reverse=down)
+    if (limit >= 0):
+        rows = rows[0:limit]
+    if (len(wanted) == 0):
+        wanted = table["columns"]
+    let result = []
+    for r in rows:
+        let one = {}
+        for name in wanted:
+            one[name] = r[name]
+        result.append(one)
+    return result
+
+def sql(db, query, params=[]):
+    let s = {"tokens": _sql_tokens(query), "pos": 0, "params": params, "used": 0}
+    let tables = db["tables"]
+    if (_sql_accept(s, "select")):
+        return _sql_select(s, db)
+    if (_sql_accept(s, "create")):
+        _sql_expect(s, "table")
+        let optional = False
+        if (_sql_accept(s, "if")):
+            _sql_expect(s, "not")
+            _sql_expect(s, "exists")
+            optional = True
+        let name = _sql_name(s)
+        _sql_expect(s, "(")
+        let columns = []
+        while (True):
+            columns.append(_sql_name(s))
+            # column types are accepted and ignored
+            while (_sql_peek(s) not in [",", ")", ""]):
+                if (_sql_peek(s) == "("):
+                    error("SQL: not supported in a column: (")
+                s["pos"] += 1
+            if (not _sql_accept(s, ",")):
+                break
+        _sql_expect(s, ")")
+        _sql_end(s)
+        if (name in tables):
+            if (optional):
+                return 0
+            error("SQL: table already exists: " + name)
+        tables[name] = {"columns": columns, "rows": []}
+        _sql_save(db)
+        return 0
+    if (_sql_accept(s, "drop")):
+        _sql_expect(s, "table")
+        let name = _sql_name(s)
+        _sql_end(s)
+        if (name not in tables):
+            error("SQL: no such table: " + name)
+        tables.pop(name)
+        _sql_save(db)
+        return 0
+    if (_sql_accept(s, "insert")):
+        _sql_expect(s, "into")
+        let table = _sql_table(s, db)
+        let columns = table["columns"]
+        if (_sql_accept(s, "(")):
+            columns = [_sql_column(table, _sql_name(s))]
+            while (_sql_accept(s, ",")):
+                columns.append(_sql_column(table, _sql_name(s)))
+            _sql_expect(s, ")")
+        _sql_expect(s, "values")
+        let added = []
+        while (True):
+            _sql_expect(s, "(")
+            let values = [_sql_value(s)]
+            while (_sql_accept(s, ",")):
+                values.append(_sql_value(s))
+            _sql_expect(s, ")")
+            if (len(values) != len(columns)):
+                error("SQL: the number of values does not match the columns")
+            let row = {}
+            for name in table["columns"]:
+                row[name] = ""
+            for name, value in zip(columns, values):
+                row[name] = value
+            added.append(row)
+            if (not _sql_accept(s, ",")):
+                break
+        _sql_end(s)
+        for row in added:
+            table["rows"].append(row)
+        _sql_save(db)
+        return len(added)
+    if (_sql_accept(s, "update")):
+        let table = _sql_table(s, db)
+        _sql_expect(s, "set")
+        let changes = []
+        while (True):
+            let column = _sql_column(table, _sql_name(s))
+            _sql_expect(s, "=")
+            changes.append([column, _sql_value(s)])
+            if (not _sql_accept(s, ",")):
+                break
+        let groups = _sql_where(s, table)
+        _sql_end(s)
+        let count = 0
+        for row in table["rows"]:
+            if (_sql_match(row, groups)):
+                for column, value in changes:
+                    row[column] = value
+                count++
+        _sql_save(db)
+        return count
+    if (_sql_accept(s, "delete")):
+        _sql_expect(s, "from")
+        let table = _sql_table(s, db)
+        let groups = _sql_where(s, table)
+        _sql_end(s)
+        let kept = [r for r in table["rows"] if not _sql_match(r, groups)]
+        let count = len(table["rows"]) - len(kept)
+        table["rows"] = kept
+        _sql_save(db)
+        return count
+    error("SQL: use SELECT, INSERT, UPDATE, DELETE, CREATE TABLE or DROP TABLE")
+)PTN"},
+    {"numpy", R"PTN(# numpy written in Pristern: arrays are nested lists
+def np_shape(a):
+    let shape = []
+    while (is_list(a)):
+        shape.append(len(a))
+        if (len(a) == 0):
+            break
+        a = a[0]
+    return shape
+def np_ndim(a):
+    return len(np_shape(a))
+def np_size(a):
+    return len(np_ravel(a))
+def _flat(a, out):
+    if (is_list(a)):
+        for x in a:
+            _flat(x, out)
+    else:
+        out.append(a)
+def np_ravel(a):
+    let out = []
+    _flat(a, out)
+    return out
+def np_flatten(a):
+    return np_ravel(a)
+def _check(a, shape, depth):
+    if (depth == len(shape)):
+        if (is_list(a)):
+            error("the array is not rectangular")
+        return a
+    if (not is_list(a) or len(a) != shape[depth]):
+        error("the array is not rectangular")
+    return [_check(x, shape, depth + 1) for x in a]
+def np_array(a):
+    return _check(a, np_shape(a), 0)
+
+# ---- creation
+def _fill(shape, depth, value):
+    if (depth == len(shape) - 1):
+        return [value] * shape[depth]
+    return [_fill(shape, depth + 1, value) for i in range(shape[depth])]
+def np_full(shape, value):
+    if (not is_list(shape)):
+        shape = [shape]
+    if (len(shape) == 0):
+        return value
+    return _fill(shape, 0, value)
+def np_zeros(shape):
+    return np_full(shape, 0)
+def np_ones(shape):
+    return np_full(shape, 1)
+def np_eye(n, m=-1):
+    if (m < 0):
+        m = n
+    return [[int(i == j) for j in range(m)] for i in range(n)]
+def np_identity(n):
+    return np_eye(n)
+def np_diag(a):
+    if (np_ndim(a) == 2):
+        let width = len(a[0])
+        return [a[i][i] for i in range(len(a)) if i < width]
+    let n = len(a)
+    let out = np_zeros([n, n])
+    for i in range(n):
+        out[i][i] = a[i]
+    return out
+def np_arange(start, stop="none", step=1):
+    if (str(stop) == "none"):
+        stop = start
+        start = 0
+    if (step == 0):
+        error("step cannot be zero")
+    let count = ceil((stop - start) / step)
+    return [start + i * step for i in range(count)]
+def np_linspace(start, stop, num=50):
+    if (num == 1):
+        return [start]
+    let step = (stop - start) / (num - 1)
+    return [start + i * step for i in range(num)]
+
+# ---- shape
+def _build(flat, shape, depth, at):
+    if (depth == len(shape) - 1):
+        return flat[at:at + shape[depth]]
+    let block = 1
+    for n in shape[depth + 1:]:
+        block *= n
+    return [_build(flat, shape, depth + 1, at + i * block) for i in range(shape[depth])]
+def np_reshape(a, shape):
+    let flat = np_ravel(a)
+    if (not is_list(shape)):
+        shape = [shape]
+    shape = shape[:]
+    let known = 1
+    let free = -1
+    for i, n in enumerate(shape):
+        if (n == -1 and free < 0):
+            free = i
+        else:
+            known *= n
+    if (free >= 0 and known != 0):
+        shape[free] = len(flat) // known
+        known *= shape[free]
+    if (known != len(flat)):
+        error("cannot reshape to this shape")
+    return _build(flat, shape, 0, 0)
+def np_transpose(a):
+    if (np_ndim(a) != 2):
+        return a[:]
+    return [[row[j] for row in a] for j in range(len(a[0]))]
+def np_concatenate(arrays, axis=0):
+    if (axis < 0):
+        axis += np_ndim(arrays[0])
+    if (axis == 0):
+        let out = []
+        for a in arrays:
+            for x in a:
+                out.append(x)
+        return out
+    let n = len(arrays[0])
+    for a in arrays:
+        if (len(a) != n):
+            error("the arrays do not match")
+    return [np_concatenate([a[i] for a in arrays], axis - 1) for i in range(n)]
+def np_stack(arrays, axis=0):
+    if (axis == 0):
+        return np_array(arrays)
+    return [np_stack([a[i] for a in arrays], axis - 1) for i in range(len(arrays[0]))]
+def np_vstack(arrays):
+    let rows = []
+    for a in arrays:
+        if (np_ndim(a) == 1):
+            rows.append([a])
+        else:
+            rows.append(a)
+    return np_concatenate(rows, 0)
+def np_hstack(arrays):
+    if (np_ndim(arrays[0]) == 1):
+        return np_concatenate(arrays, 0)
+    return np_concatenate(arrays, 1)
+def np_flip(a):
+    if (not is_list(a)):
+        return a
+    return [np_flip(x) for x in a[::-1]]
+def np_repeat(a, n):
+    return [x for x in np_ravel(a) for i in range(n)]
+def np_tile(a, n):
+    if (np_ndim(a) == 1):
+        return a * n
+    return [np_tile(x, n) for x in a]
+
+# ---- element by element, with broadcasting
+def _bin(a, b, f):
+    if (is_list(a) and is_list(b)):
+        let da = np_ndim(a)
+        let db = np_ndim(b)
+        if (da > db):
+            return [_bin(x, b, f) for x in a]
+        if (db > da):
+            return [_bin(a, y, f) for y in b]
+        if (len(a) == len(b)):
+            return [_bin(x, y, f) for x, y in zip(a, b)]
+        if (len(a) == 1):
+            return [_bin(a[0], y, f) for y in b]
+        if (len(b) == 1):
+            return [_bin(x, b[0], f) for x in a]
+        error("the shapes do not match")
+    if (is_list(a)):
+        return [_bin(x, b, f) for x in a]
+    if (is_list(b)):
+        return [_bin(a, y, f) for y in b]
+    return f(a, b)
+def _map(a, f):
+    if (is_list(a)):
+        return [_map(x, f) for x in a]
+    return f(a)
+def np_add(a, b):
+    return _bin(a, b, lambda x, y: x + y)
+def np_subtract(a, b):
+    return _bin(a, b, lambda x, y: x - y)
+def np_multiply(a, b):
+    return _bin(a, b, lambda x, y: x * y)
+def np_divide(a, b):
+    return _bin(a, b, lambda x, y: x / y)
+def np_floor_divide(a, b):
+    return _bin(a, b, lambda x, y: x // y)
+def np_mod(a, b):
+    return _bin(a, b, lambda x, y: x % y)
+def np_power(a, b):
+    return _bin(a, b, lambda x, y: x ** y)
+def np_maximum(a, b):
+    return _bin(a, b, lambda x, y: max(x, y))
+def np_minimum(a, b):
+    return _bin(a, b, lambda x, y: min(x, y))
+def np_equal(a, b):
+    return _bin(a, b, lambda x, y: x == y)
+def np_not_equal(a, b):
+    return _bin(a, b, lambda x, y: x != y)
+def np_greater(a, b):
+    return _bin(a, b, lambda x, y: x > y)
+def np_greater_equal(a, b):
+    return _bin(a, b, lambda x, y: x >= y)
+def np_less(a, b):
+    return _bin(a, b, lambda x, y: x < y)
+def np_less_equal(a, b):
+    return _bin(a, b, lambda x, y: x <= y)
+def np_logical_and(a, b):
+    return _bin(a, b, lambda x, y: not not x and not not y)
+def np_logical_or(a, b):
+    return _bin(a, b, lambda x, y: not not x or not not y)
+def np_logical_not(a):
+    return _map(a, lambda x: not x)
+def np_abs(a):
+    return _map(a, abs)
+def np_negative(a):
+    return _map(a, lambda x: -x)
+def np_sign(a):
+    return _map(a, lambda x: int(x > 0) - int(x < 0))
+def np_square(a):
+    return _map(a, lambda x: x * x)
+def np_sqrt(a):
+    return _map(a, sqrt)
+def np_exp(a):
+    return _map(a, lambda x: e ** x)
+def np_log(a):
+    return _map(a, log)
+def np_log10(a):
+    return _map(a, log10)
+def np_log2(a):
+    return _map(a, log2)
+def np_sin(a):
+    return _map(a, sin)
+def np_cos(a):
+    return _map(a, cos)
+def np_tan(a):
+    return _map(a, tan)
+def np_floor(a):
+    return _map(a, floor)
+def np_ceil(a):
+    return _map(a, ceil)
+def np_round(a, digits=0):
+    return _map(a, lambda x: round(x, digits))
+def np_clip(a, low, high):
+    return _map(a, lambda x: min(max(x, low), high))
+def np_where(condition, x, y):
+    let picked = _bin(condition, x, lambda c, v: v if c else "_no")
+    return _bin(picked, y, lambda p, q: q if str(p) == "_no" else p)
+
+# ---- reductions, with axis
+def _along(a, axis, f):
+    if (str(axis) == "all"):
+        return f(np_ravel(a))
+    if (axis < 0):
+        axis += np_ndim(a)
+    if (np_ndim(a) == 1):
+        return f(a)
+    if (axis == 0):
+        return [_along([row[i] for row in a], 0, f) for i in range(len(a[0]))]
+    return [_along(row, axis - 1, f) for row in a]
+def _total(v):
+    let t = 0
+    for x in v:
+        t += x
+    return t
+def _product(v):
+    let t = 1
+    for x in v:
+        t *= x
+    return t
+def _average(v):
+    return _total(v) / len(v)
+def _variance(v):
+    let m = _average(v)
+    return _total([(x - m) ** 2 for x in v]) / len(v)
+def _rank_value(v, q):
+    let s = v[:]
+    s.sort()
+    let at = (len(s) - 1) * q / 100
+    let low = int(floor(at))
+    let high = int(ceil(at))
+    return s[low] + (s[high] - s[low]) * (at - low)
+def _first(v, wanted):
+    return v.index(wanted)
+def np_sum(a, axis="all"):
+    return _along(a, axis, _total)
+def np_prod(a, axis="all"):
+    return _along(a, axis, _product)
+def np_min(a, axis="all"):
+    return _along(a, axis, lambda v: min(v))
+def np_max(a, axis="all"):
+    return _along(a, axis, lambda v: max(v))
+def np_ptp(a, axis="all"):
+    return _along(a, axis, lambda v: max(v) - min(v))
+def np_mean(a, axis="all"):
+    return _along(a, axis, _average)
+def np_var(a, axis="all"):
+    return _along(a, axis, _variance)
+def np_std(a, axis="all"):
+    return _along(a, axis, lambda v: sqrt(_variance(v)))
+def np_percentile(a, q, axis="all"):
+    return _along(a, axis, lambda v: _rank_value(v, q))
+def np_median(a, axis="all"):
+    return np_percentile(a, 50, axis)
+def np_argmin(a, axis="all"):
+    return _along(a, axis, lambda v: _first(v, min(v)))
+def np_argmax(a, axis="all"):
+    return _along(a, axis, lambda v: _first(v, max(v)))
+def np_any(a, axis="all"):
+    return _along(a, axis, lambda v: len([x for x in v if x]) > 0)
+def np_all(a, axis="all"):
+    return _along(a, axis, lambda v: len([x for x in v if not x]) == 0)
+def np_count_nonzero(a, axis="all"):
+    return _along(a, axis, lambda v: len([x for x in v if x]))
+def _running(v, f):
+    let out = []
+    for x in v:
+        if (len(out) == 0):
+            out.append(x)
+        else:
+            out.append(f(out[-1], x))
+    return out
+def np_cumsum(a):
+    return _running(np_ravel(a), lambda t, x: t + x)
+def np_cumprod(a):
+    return _running(np_ravel(a), lambda t, x: t * x)
+def np_diff(a):
+    return [a[i] - a[i - 1] for i in range(1, len(a))]
+
+# ---- sorting and searching
+def np_sort(a):
+    if (np_ndim(a) > 1):
+        return [np_sort(x) for x in a]
+    let out = a[:]
+    out.sort()
+    return out
+def np_argsort(a):
+    let order = range(len(a))
+    order.sort(key=lambda i: a[i])
+    return order
+def np_unique(a):
+    let out = []
+    for x in np_sort(np_ravel(a)):
+        if (len(out) == 0 or out[-1] != x):
+            out.append(x)
+    return out
+def np_nonzero(a):
+    return [i for i, x in enumerate(a) if x]
+
+# ---- linear algebra
+def _inner(a, b):
+    if (len(a) != len(b)):
+        error("the shapes do not match")
+    let t = 0
+    for x, y in zip(a, b):
+        t += x * y
+    return t
+def np_dot(a, b):
+    if (not is_list(a) or not is_list(b)):
+        return np_multiply(a, b)
+    if (np_ndim(a) == 1 and np_ndim(b) == 1):
+        return _inner(a, b)
+    if (np_ndim(a) == 1):
+        return [_inner(a, column) for column in np_transpose(b)]
+    if (np_ndim(b) == 1):
+        return [_inner(row, b) for row in a]
+    let columns = np_transpose(b)
+    return [[_inner(row, column) for column in columns] for row in a]
+def np_matmul(a, b):
+    return np_dot(a, b)
+def np_inner(a, b):
+    return _inner(a, b)
+def np_outer(a, b):
+    return [[x * y for y in np_ravel(b)] for x in np_ravel(a)]
+def np_trace(a):
+    return _total(np_diag(a))
+def np_norm(a):
+    return sqrt(_total([x * x for x in np_ravel(a)]))
 def _reduce(m, width):
     let n = len(m)
     let det = 1
-    for (let c = 0, c < n, c++):
+    for c in range(n):
         let best = c
-        for (let r = c + 1, r < n, r++):
+        for r in range(c + 1, n):
             if (abs(m[r][c]) > abs(m[best][c])):
                 best = r
         if (abs(m[best][c]) < 0.000000000001):
             return 0
         if (best != c):
-            let t = m[c]
-            m[c] = m[best]
-            m[best] = t
+            m[c], m[best] = m[best], m[c]
             det = -det
         det *= m[c][c]
-        for (let r = 0, r < n, r++):
+        for r in range(n):
             if (r != c):
                 let f = m[r][c] / m[c][c]
-                for (let k = c, k < width, k++):
+                for k in range(c, width):
                     m[r][k] -= f * m[c][k]
     return det
+def _square_matrix(a):
+    if (np_ndim(a) != 2 or len(a) != len(a[0])):
+        error("a square matrix is needed")
 def np_det(a):
-    let m = []
-    for row in a:
-        m.append(row + [])
-    return _reduce(m, len(a))
+    _square_matrix(a)
+    return _reduce([row[:] for row in a], len(a))
 def np_solve(a, b):
-    let n = len(b)
-    let m = []
-    for (let i = 0, i < n, i++):
-        m.append(a[i] + [b[i]])
-    if (_reduce(m, n + 1) == 0):
-        error("matrix is singular")
-    let x = []
-    for (let i = 0, i < n, i++):
-        x.append(m[i][n] / m[i][i])
-    return x
-def np_inverse(a):
+    _square_matrix(a)
     let n = len(a)
-    let m = []
-    for (let i = 0, i < n, i++):
-        let row = a[i] + []
-        for (let j = 0, j < n, j++):
-            row.append(int(i == j))
-        m.append(row)
-    if (_reduce(m, 2 * n) == 0):
+    let single = np_ndim(b) == 1
+    let right = [[x] for x in b] if single else b
+    let m = [a[i] + right[i] for i in range(n)]
+    let width = len(m[0])
+    if (_reduce(m, width) == 0):
         error("matrix is singular")
-    let result = []
-    for (let i = 0, i < n, i++):
-        let row = []
-        for (let j = 0, j < n, j++):
-            row.append(m[i][n + j] / m[i][i])
-        result.append(row)
-    return result
+    let x = [[m[i][k] / m[i][i] for k in range(n, width)] for i in range(n)]
+    return [row[0] for row in x] if single else x
+def np_inv(a):
+    _square_matrix(a)
+    return np_solve(a, np_eye(len(a)))
+def np_inverse(a):
+    return np_inv(a)
+def np_matrix_power(a, n):
+    _square_matrix(a)
+    if (n < 0):
+        a = np_inv(a)
+        n = -n
+    let out = np_eye(len(a))
+    for i in range(n):
+        out = np_dot(out, a)
+    return out
+def np_matrix_rank(a):
+    let m = [row[:] for row in a]
+    let rank = 0
+    for c in range(len(m[0])):
+        if (rank >= len(m)):
+            break
+        let best = rank
+        for r in range(rank + 1, len(m)):
+            if (abs(m[r][c]) > abs(m[best][c])):
+                best = r
+        if (abs(m[best][c]) < 0.0000000001):
+            continue
+        m[rank], m[best] = m[best], m[rank]
+        for r in range(rank + 1, len(m)):
+            let f = m[r][c] / m[rank][c]
+            for k in range(c, len(m[0])):
+                m[r][k] -= f * m[rank][k]
+        rank++
+    return rank
+
+# ---- more creation
+def np_empty(shape):
+    return np_zeros(shape)
+def np_zeros_like(a):
+    return np_zeros(np_shape(a))
+def np_ones_like(a):
+    return np_ones(np_shape(a))
+def np_full_like(a, value):
+    return np_full(np_shape(a), value)
+def np_logspace(start, stop, num=50):
+    return [10 ** x for x in np_linspace(start, stop, num)]
+def np_meshgrid(x, y):
+    return ([x[:] for i in range(len(y))], [[v] * len(x) for v in y])
+def np_astype(a, kind):
+    if (kind == "int"):
+        return _map(a, lambda x: int(x))
+    if (kind == "float"):
+        return _map(a, lambda x: float(x))
+    if (kind == "bool"):
+        return _map(a, lambda x: not not x)
+    if (kind == "str"):
+        return _map(a, str)
+    error("the type must be int, float, bool or str")
+
+# ---- editing
+def np_append(a, values):
+    return np_ravel(a) + np_ravel(values)
+def np_insert(a, at, value):
+    let out = a[:]
+    out.insert(at, value)
+    return out
+def np_delete(a, at):
+    if (at < 0):
+        at += len(a)
+    if (at < 0 or at >= len(a)):
+        error("index out of range")
+    return [x for i, x in enumerate(a) if i != at]
+def np_roll(a, shift):
+    let n = len(a)
+    if (n == 0):
+        return []
+    return [a[(i - shift) % n] for i in range(n)]
+def np_split(a, parts):
+    if (parts < 1 or len(a) % parts != 0):
+        error("the array does not split into equal parts")
+    let size = len(a) // parts
+    return [a[i * size:(i + 1) * size] for i in range(parts)]
+def np_squeeze(a):
+    return np_reshape(a, [n for n in np_shape(a) if n != 1])
+def np_expand_dims(a, axis):
+    let shape = np_shape(a)
+    if (axis < 0):
+        axis += len(shape) + 1
+    shape.insert(axis, 1)
+    return np_reshape(a, shape)
+def np_swapaxes(a, i, j):
+    if (np_ndim(a) != 2):
+        error("swapaxes works on 2 dimensions here")
+    if (i == j):
+        return [row[:] for row in a]
+    return np_transpose(a)
+def np_tril(a, k=0):
+    return [[x if j - i <= k else 0 for j, x in enumerate(row)] for i, row in enumerate(a)]
+def np_triu(a, k=0):
+    return [[x if j - i >= k else 0 for j, x in enumerate(row)] for i, row in enumerate(a)]
+def np_kron(a, b):
+    return [[x * y for x in ra for y in rb] for ra in a for rb in b]
+
+# ---- sets and searching
+def np_isin(a, values):
+    return _map(a, lambda x: x in values)
+def np_intersect1d(a, b):
+    let other = np_ravel(b)
+    return [x for x in np_unique(a) if x in other]
+def np_union1d(a, b):
+    return np_unique(np_ravel(a) + np_ravel(b))
+def np_setdiff1d(a, b):
+    let other = np_ravel(b)
+    return [x for x in np_unique(a) if x not in other]
+def np_searchsorted(a, v, side="left"):
+    let low = 0
+    let high = len(a)
+    while (low < high):
+        let middle = (low + high) // 2
+        if (a[middle] < v or (side == "right" and a[middle] == v)):
+            low = middle + 1
+        else:
+            high = middle
+    return low
+def np_array_equal(a, b):
+    return np_shape(a) == np_shape(b) and np_ravel(a) == np_ravel(b)
+def np_allclose(a, b, rtol=0.00001, atol=0.00000001):
+    return np_all(_bin(a, b, lambda x, y: abs(x - y) <= atol + rtol * abs(y)))
+
+# ---- statistics
+def np_average(a, weights="none"):
+    if (str(weights) == "none"):
+        return np_mean(a)
+    let total = _total(weights)
+    if (total == 0):
+        error("the weights sum to zero")
+    return _inner(a, weights) / total
+def np_cov(a, b="none"):
+    let rows = a if str(b) == "none" else [a, b]
+    let n = len(rows[0])
+    let centered = []
+    for row in rows:
+        let m = _average(row)
+        centered.append([x - m for x in row])
+    return [[_inner(p, q) / (n - 1) for q in centered] for p in centered]
+def np_corrcoef(a, b="none"):
+    let c = np_cov(a, b)
+    return [[c[i][j] / sqrt(c[i][i] * c[j][j]) for j in range(len(c))] for i in range(len(c))]
+def np_bincount(a):
+    if (len(a) == 0):
+        return []
+    let out = [0] * (max(a) + 1)
+    for x in a:
+        if (x < 0):
+            error("bincount needs values that are not negative")
+        out[x] += 1
+    return out
+def np_histogram(a, bins=10):
+    let values = np_ravel(a)
+    let low = min(values)
+    let high = max(values)
+    if (low == high):
+        low -= 0.5
+        high += 0.5
+    let width = (high - low) / bins
+    let edges = [low + i * width for i in range(bins)] + [high]
+    let counts = [0] * bins
+    for x in values:
+        let k = int((x - low) / width)
+        k = min(k, bins - 1)
+        if (x < edges[k]):
+            k--
+        elif (k < bins - 1 and x >= edges[k + 1]):
+            k++
+        counts[k] += 1
+    return (counts, edges)
+
+# ---- numeric
+def np_interp(x, xs, ys):
+    if (is_list(x)):
+        return [np_interp(v, xs, ys) for v in x]
+    if (x <= xs[0]):
+        return ys[0]
+    if (x >= xs[-1]):
+        return ys[-1]
+    let i = np_searchsorted(xs, x, "right")
+    return ys[i - 1] + (ys[i] - ys[i - 1]) * (x - xs[i - 1]) / (xs[i] - xs[i - 1])
+def np_trapezoid(y, dx=1):
+    return _total([(y[i] + y[i - 1]) / 2 * dx for i in range(1, len(y))])
+def np_gradient(y):
+    let n = len(y)
+    if (n < 2):
+        error("gradient needs two values")
+    let out = [y[1] - y[0]]
+    for i in range(1, n - 1):
+        out.append((y[i + 1] - y[i - 1]) / 2)
+    out.append(y[n - 1] - y[n - 2])
+    return out
+def np_convolve(a, b):
+    let out = [0] * (len(a) + len(b) - 1)
+    for i, x in enumerate(a):
+        for j, y in enumerate(b):
+            out[i + j] += x * y
+    return out
+def np_polyval(p, x):
+    if (is_list(x)):
+        return [np_polyval(p, v) for v in x]
+    let out = 0
+    for c in p:
+        out = out * x + c
+    return out
+def np_polyfit(x, y, degree):
+    let a = [[v ** (degree - k) for k in range(degree + 1)] for v in x]
+    return np_lstsq(a, y)
+def np_vdot(a, b):
+    return _inner(np_ravel(a), np_ravel(b))
+def np_cross(a, b):
+    if (len(a) != 3 or len(b) != 3):
+        error("cross needs two vectors of 3 values")
+    return [a[1] * b[2] - a[2] * b[1], a[2] * b[0] - a[0] * b[2], a[0] * b[1] - a[1] * b[0]]
+
+# ---- decompositions
+def np_cholesky(a):
+    _square_matrix(a)
+    let n = len(a)
+    let low = np_zeros([n, n])
+    for i in range(n):
+        for j in range(i + 1):
+            let rest = a[i][j]
+            for k in range(j):
+                rest -= low[i][k] * low[j][k]
+            if (i == j):
+                if (rest <= 0):
+                    error("the matrix is not positive definite")
+                low[i][j] = sqrt(rest)
+            else:
+                low[i][j] = rest / low[j][j]
+    return low
+def np_qr(a):
+    let columns = np_transpose(a)
+    let q = []
+    let r = np_zeros([len(columns), len(columns)])
+    for j, column in enumerate(columns):
+        let v = column[:]
+        for i, basis in enumerate(q):
+            r[i][j] = _inner(basis, v)
+            v = [x - r[i][j] * b for x, b in zip(v, basis)]
+        r[j][j] = sqrt(_inner(v, v))
+        if (r[j][j] < 0.0000000001):
+            error("the columns are not independent")
+        q.append([x / r[j][j] for x in v])
+    return (np_transpose(q), r)
+def np_lstsq(a, b):
+    let q, r = np_qr(a)
+    let n = len(r)
+    let right = np_dot(np_transpose(q), b)
+    let x = [0] * n
+    for i in range(n - 1, -1, -1):
+        let rest = right[i]
+        for k in range(i + 1, n):
+            rest -= r[i][k] * x[k]
+        x[i] = rest / r[i][i]
+    return x
+# eigenvalues and eigenvectors of a symmetric matrix (Jacobi)
+def np_eigh(a):
+    _square_matrix(a)
+    let n = len(a)
+    for i in range(n):
+        for j in range(n):
+            if (abs(a[i][j] - a[j][i]) > 0.0000001):
+                error("eigh needs a symmetric matrix")
+    let m = [row[:] for row in a]
+    let v = np_eye(n)
+    for sweep in range(60):
+        let off = 0
+        for i in range(n):
+            for j in range(i + 1, n):
+                off += m[i][j] * m[i][j]
+        if (off < 0.00000000000000000001):
+            break
+        for p in range(n):
+            for q in range(p + 1, n):
+                if (abs(m[p][q]) < 0.000000000000001):
+                    continue
+                let theta = (m[q][q] - m[p][p]) / (2 * m[p][q])
+                let t = (1 if theta >= 0 else -1) / (abs(theta) + sqrt(theta * theta + 1))
+                let c = 1 / sqrt(t * t + 1)
+                let s = t * c
+                for k in range(n):
+                    let x = m[k][p]
+                    let y = m[k][q]
+                    m[k][p] = c * x - s * y
+                    m[k][q] = s * x + c * y
+                for k in range(n):
+                    let x = m[p][k]
+                    let y = m[q][k]
+                    m[p][k] = c * x - s * y
+                    m[q][k] = s * x + c * y
+                for k in range(n):
+                    let x = v[k][p]
+                    let y = v[k][q]
+                    v[k][p] = c * x - s * y
+                    v[k][q] = s * x + c * y
+    let order = range(n)
+    order.sort(key=lambda i: m[i][i])
+    return ([m[i][i] for i in order], [[row[i] for i in order] for row in v])
+
+# ---- fft: a complex number is a pair [real, imaginary]
+def _fft(x, sign):
+    let n = len(x)
+    if (n == 1):
+        return [x[0]]
+    if (n % 2 == 1):
+        let out = []
+        for k in range(n):
+            let re = 0
+            let im = 0
+            for t, v in enumerate(x):
+                let angle = sign * 2 * pi * k * t / n
+                re += v[0] * cos(angle) - v[1] * sin(angle)
+                im += v[0] * sin(angle) + v[1] * cos(angle)
+            out.append([re, im])
+        return out
+    let even = _fft(x[::2], sign)
+    let odd = _fft(x[1::2], sign)
+    let half = n // 2
+    let out = [0] * n
+    for k in range(half):
+        let angle = sign * 2 * pi * k / n
+        let re = cos(angle) * odd[k][0] - sin(angle) * odd[k][1]
+        let im = cos(angle) * odd[k][1] + sin(angle) * odd[k][0]
+        out[k] = [even[k][0] + re, even[k][1] + im]
+        out[k + half] = [even[k][0] - re, even[k][1] - im]
+    return out
+def _complex(v):
+    if (is_list(v)):
+        return v
+    return [v, 0]
+def np_fft(a):
+    return _fft([_complex(v) for v in a], -1)
+def np_ifft(a):
+    let n = len(a)
+    return [[v[0] / n, v[1] / n] for v in _fft([_complex(v) for v in a], 1)]
+def np_fft_abs(a):
+    return [sqrt(v[0] * v[0] + v[1] * v[1]) for v in a]
+
+# ---- random (Park-Miller generator, can be seeded; not the same numbers as numpy)
+let _np_state = [int(random() * 2147483645) + 1]
+def np_random_seed(seed):
+    _np_state[0] = seed % 2147483646 + 1
+def _uniform():
+    _np_state[0] = _np_state[0] * 48271 % 2147483647
+    return (_np_state[0] - 1) / 2147483646
+def _random_array(shape, f):
+    return _map(np_zeros(shape), f)
+def np_random_rand(shape=1):
+    return _random_array(shape, lambda x: _uniform())
+def np_random_uniform(low, high, shape=1):
+    return _random_array(shape, lambda x: low + (high - low) * _uniform())
+def np_random_randint(low, high, shape=1):
+    return _random_array(shape, lambda x: low + int(_uniform() * (high - low)))
+def _gauss(mean, deviation):
+    return mean + deviation * sqrt(-2 * log(1 - _uniform())) * cos(2 * pi * _uniform())
+def np_random_randn(shape=1):
+    return _random_array(shape, lambda x: _gauss(0, 1))
+def np_random_normal(mean=0, deviation=1, shape=1):
+    return _random_array(shape, lambda x: _gauss(mean, deviation))
+def np_random_shuffle(a):
+    for i in range(len(a) - 1, 0, -1):
+        let j = int(_uniform() * (i + 1))
+        a[i], a[j] = a[j], a[i]
+def np_random_permutation(n):
+    let out = n[:] if is_list(n) else range(n)
+    np_random_shuffle(out)
+    return out
+def np_random_choice(a, size=1):
+    let values = range(a) if not is_list(a) else a
+    return [values[int(_uniform() * len(values))] for i in range(size)]
 )PTN"},
-    {"pandas", R"PTN(import csv
+    {"pandas", R"PTN(# pandas written in Pristern. A missing value is the empty text ""
+import csv
+import json
+import datetime
+
+def _missing(v):
+    return is_text(v) and v == ""
+def _present(values):
+    return [v for v in values if not _missing(v)]
+def _numbers(values):
+    let out = _present(values)
+    for v in out:
+        if (not is_number(v)):
+            error("this needs a column of numbers")
+    return out
+def _is_numeric(values):
+    let found = False
+    for v in values:
+        if (not _missing(v)):
+            if (not is_number(v)):
+                return False
+            found = True
+    return found
+def _p_sum(values):
+    let t = 0
+    for v in _numbers(values):
+        t += v
+    return t
+def _p_mean(values):
+    let v = _numbers(values)
+    if (len(v) == 0):
+        return ""
+    return _p_sum(v) / len(v)
+def _p_var(values):
+    let v = _numbers(values)
+    if (len(v) < 2):
+        return ""
+    let m = _p_mean(v)
+    let t = 0
+    for x in v:
+        t += (x - m) ** 2
+    return t / (len(v) - 1)
+def _p_std(values):
+    let v = _p_var(values)
+    return "" if _missing(v) else sqrt(v)
+def _p_min(values):
+    let v = _present(values)
+    return "" if len(v) == 0 else _ordered(v)[0]
+def _p_max(values):
+    let v = _present(values)
+    return "" if len(v) == 0 else _ordered(v)[-1]
+def _p_quantile(values, q):
+    let v = _ordered(_numbers(values))
+    if (len(v) == 0):
+        return ""
+    let at = (len(v) - 1) * q
+    let low = int(floor(at))
+    let high = int(ceil(at))
+    return v[low] + (v[high] - v[low]) * (at - low)
+def _p_median(values):
+    return _p_quantile(values, 0.5)
+def _p_count(values):
+    return len(_present(values))
+def _p_first(values):
+    let v = _present(values)
+    return "" if len(v) == 0 else v[0]
+def _p_last(values):
+    let v = _present(values)
+    return "" if len(v) == 0 else v[-1]
+def _ordered(values):
+    let out = values[:]
+    out.sort()
+    return out
+def _unique(values):
+    let out = []
+    let seen = {}
+    for v in values:
+        let k = ("t" if is_text(v) else "n") + str(v)
+        if (k not in seen):
+            seen[k] = True
+            out.append(v)
+    return out
+def _aggregate(name, values):
+    if (not is_text(name)):
+        return name(values)
+    let table = {"sum": _p_sum, "mean": _p_mean, "min": _p_min, "max": _p_max, "count": _p_count, "median": _p_median, "std": _p_std, "var": _p_var, "first": _p_first, "last": _p_last, "nunique": lambda v: len(_unique(_present(v)))}
+    if (name not in table):
+        error("unknown aggregation: " + name)
+    let f = table[name]
+    return f(values)
+# positions of values in order; missing values go last
+def _order(values, ascending):
+    let good = [i for i, v in enumerate(values) if not _missing(v)]
+    let empty = [i for i, v in enumerate(values) if _missing(v)]
+    good.sort(key=lambda i: values[i], reverse=not ascending)
+    return good + empty
+def _pad(text, width):
+    return " " * (width - len(text)) + text
+def _cell(v):
+    if (_missing(v)):
+        return "NaN"
+    return str(v)
+def _wanted(x):
+    if (is_list(x)):
+        return x
+    return [x]
+
+class Series:
+    def init(self, values, name=""):
+        if (not is_list(values)):
+            error("a Series needs a list")
+        self.values = values
+        self.name = name
+    def size(self):
+        return len(self.values)
+    def len(self):
+        return len(self.values)
+    def tolist(self):
+        return self.values[:]
+    def get(self, i):
+        return self.values[i]
+    def sum(self):
+        return _p_sum(self.values)
+    def mean(self):
+        return _p_mean(self.values)
+    def median(self):
+        return _p_median(self.values)
+    def min(self):
+        return _p_min(self.values)
+    def max(self):
+        return _p_max(self.values)
+    def std(self):
+        return _p_std(self.values)
+    def var(self):
+        return _p_var(self.values)
+    def count(self):
+        return _p_count(self.values)
+    def quantile(self, q=0.5):
+        return _p_quantile(self.values, q)
+    def unique(self):
+        return _unique(self.values)
+    def nunique(self):
+        return len(_unique(_present(self.values)))
+    def mode(self):
+        let best = []
+        let times = 0
+        for v in _unique(_present(self.values)):
+            let n = self.values.count(v)
+            if (n > times):
+                best = [v]
+                times = n
+            elif (n == times):
+                best.append(v)
+        return _ordered(best)
+    def value_counts(self):
+        let keys = _unique(_present(self.values))
+        let counts = [self.values.count(k) for k in keys]
+        return [(keys[i], counts[i]) for i in _order(counts, False)]
+    def idxmax(self):
+        return self.values.index(self.max())
+    def idxmin(self):
+        return self.values.index(self.min())
+    def head(self, n=5):
+        return Series(self.values[:n], self.name)
+    def tail(self, n=5):
+        return Series(self.values[max(len(self.values) - n, 0):], self.name)
+    def map(self, f):
+        return Series([v if _missing(v) else f(v) for v in self.values], self.name)
+    def apply(self, f):
+        return self.map(f)
+    def _with(self, other, f):
+        let right = _aligned(other, len(self.values))
+        return Series(["" if _missing(a) or _missing(b) else f(a, b) for a, b in zip(self.values, right)], self.name)
+    def add(self, other):
+        return self._with(other, lambda a, b: a + b)
+    def sub(self, other):
+        return self._with(other, lambda a, b: a - b)
+    def mul(self, other):
+        return self._with(other, lambda a, b: a * b)
+    def div(self, other):
+        return self._with(other, lambda a, b: a / b)
+    def _test(self, other, f):
+        let right = _aligned(other, len(self.values))
+        return Series([False if _missing(a) or _missing(b) else f(a, b) for a, b in zip(self.values, right)], self.name)
+    def eq(self, other):
+        return self._test(other, lambda a, b: a == b)
+    def ne(self, other):
+        let same = self.eq(other)
+        return Series([not x for x in same.values], self.name)
+    def gt(self, other):
+        return self._test(other, lambda a, b: a > b)
+    def lt(self, other):
+        return self._test(other, lambda a, b: a < b)
+    def ge(self, other):
+        return self._test(other, lambda a, b: a >= b)
+    def le(self, other):
+        return self._test(other, lambda a, b: a <= b)
+    def isin(self, values):
+        return Series([v in values for v in self.values], self.name)
+    def between(self, low, high):
+        return Series([not _missing(v) and v >= low and v <= high for v in self.values], self.name)
+    def isna(self):
+        return Series([_missing(v) for v in self.values], self.name)
+    def fillna(self, value):
+        return Series([value if _missing(v) else v for v in self.values], self.name)
+    def dropna(self):
+        return Series(_present(self.values), self.name)
+    def abs(self):
+        return self.map(abs)
+    def round(self, digits=0):
+        return self.map(lambda v: round(v, digits))
+    def astype(self, kind):
+        if (kind == "int"):
+            return self.map(int)
+        if (kind == "float"):
+            return self.map(float)
+        if (kind == "str"):
+            return self.map(str)
+        error("the type must be int, float or str")
+    def cumsum(self):
+        let t = 0
+        let out = []
+        for v in self.values:
+            if (_missing(v)):
+                out.append("")
+            else:
+                t += v
+                out.append(t)
+        return Series(out, self.name)
+    def diff(self):
+        let a = self.values
+        return Series(["" if i == 0 or _missing(a[i]) or _missing(a[i - 1]) else a[i] - a[i - 1] for i in range(len(a))], self.name)
+    def shift(self, n=1):
+        let a = self.values
+        return Series([a[i - n] if i - n >= 0 and i - n < len(a) else "" for i in range(len(a))], self.name)
+    def sort_values(self, ascending=True):
+        return Series([self.values[i] for i in _order(self.values, ascending)], self.name)
+    def str_upper(self):
+        return self.map(lambda v: v.upper())
+    def str_lower(self):
+        return self.map(lambda v: v.lower())
+    def str_strip(self):
+        return self.map(lambda v: v.strip())
+    def str_contains(self, part):
+        return Series([not _missing(v) and part in v for v in self.values], self.name)
+    def str_len(self):
+        return self.map(len)
+    def prod(self):
+        let t = 1
+        for v in _numbers(self.values):
+            t *= v
+        return t
+    def sem(self):
+        return self.std() / sqrt(self.count())
+    def skew(self):
+        let v = _numbers(self.values)
+        let n = len(v)
+        if (n < 3):
+            return ""
+        let m = _p_mean(v)
+        let second = 0
+        let third = 0
+        for x in v:
+            second += (x - m) ** 2
+            third += (x - m) ** 3
+        if (second == 0):
+            return 0
+        return sqrt(n * (n - 1)) / (n - 2) * (third / n) / (second / n) ** 1.5
+    def _running(self, f):
+        let out = []
+        let have = False
+        let t = 0
+        for v in self.values:
+            if (_missing(v)):
+                out.append("")
+                continue
+            t = f(t, v) if have else v
+            have = True
+            out.append(t)
+        return Series(out, self.name)
+    def cummax(self):
+        return self._running(lambda a, b: max(a, b))
+    def cummin(self):
+        return self._running(lambda a, b: min(a, b))
+    def cumprod(self):
+        return self._running(lambda a, b: a * b)
+    def ffill(self):
+        let out = []
+        let last = ""
+        for v in self.values:
+            if (not _missing(v)):
+                last = v
+            out.append(last)
+        return Series(out, self.name)
+    def bfill(self):
+        let back = Series(self.values[::-1]).ffill()
+        return Series(back.values[::-1], self.name)
+    def interpolate(self):
+        let out = self.values[:]
+        let previous = -1
+        for i, v in enumerate(out):
+            if (_missing(v)):
+                continue
+            if (previous >= 0):
+                for j in range(previous + 1, i):
+                    out[j] = out[previous] + (v - out[previous]) * (j - previous) / (i - previous)
+            previous = i
+        if (previous >= 0):
+            for j in range(previous + 1, len(out)):
+                out[j] = out[previous]
+        return Series(out, self.name)
+    def pct_change(self):
+        let a = self.ffill().values
+        return Series(["" if i == 0 or _missing(a[i]) or _missing(a[i - 1]) else a[i] / a[i - 1] - 1 for i in range(len(a))], self.name)
+    def rank(self, method="average", ascending=True):
+        let order = [i for i in _order(self.values, ascending) if not _missing(self.values[i])]
+        let out = [""] * len(self.values)
+        let start = 0
+        let group = 0
+        while (start < len(order)):
+            let stop = start
+            while (stop + 1 < len(order) and self.values[order[stop + 1]] == self.values[order[start]]):
+                stop++
+            group++
+            for k in range(start, stop + 1):
+                if (method == "average"):
+                    out[order[k]] = (start + stop) / 2 + 1
+                elif (method == "min"):
+                    out[order[k]] = start + 1
+                elif (method == "max"):
+                    out[order[k]] = stop + 1
+                elif (method == "first"):
+                    out[order[k]] = k + 1
+                elif (method == "dense"):
+                    out[order[k]] = group
+                else:
+                    error("unknown rank method: " + method)
+            start = stop + 1
+        return Series(out, self.name)
+    def replace(self, old, new):
+        return Series([new if v in [old] else v for v in self.values], self.name)
+    def clip(self, lower, upper):
+        return self.map(lambda v: min(max(v, lower), upper))
+    def nlargest(self, n=5):
+        return self.sort_values(False).head(n)
+    def nsmallest(self, n=5):
+        return self.sort_values().head(n)
+    def notna(self):
+        return Series([not _missing(v) for v in self.values], self.name)
+    def mask(self, condition, value=""):
+        let flags = _aligned(condition, len(self.values))
+        return Series([value if flags[i] else v for i, v in enumerate(self.values)], self.name)
+    def keep(self, condition, value=""):
+        let flags = _aligned(condition, len(self.values))
+        return Series([v if flags[i] else value for i, v in enumerate(self.values)], self.name)
+    def both(self, other):
+        return Series([not not a and not not b for a, b in zip(self.values, _aligned(other, len(self.values)))], self.name)
+    def either(self, other):
+        return Series([not not a or not not b for a, b in zip(self.values, _aligned(other, len(self.values)))], self.name)
+    def invert(self):
+        return Series([not v for v in self.values], self.name)
+    def rolling(self, window, min_periods=-1):
+        return Rolling(self, window, window if min_periods < 0 else min_periods)
+    def str_replace(self, old, new):
+        return self.map(lambda v: v.replace(old, new))
+    def str_split(self, sep=" "):
+        return self.map(lambda v: v.split(sep))
+    def str_startswith(self, part):
+        return Series([not _missing(v) and v.startswith(part) for v in self.values], self.name)
+    def str_endswith(self, part):
+        return Series([not _missing(v) and v.endswith(part) for v in self.values], self.name)
+    def dt_year(self):
+        return self.map(lambda v: int(v[0:4]))
+    def dt_month(self):
+        return self.map(lambda v: int(v[5:7]))
+    def dt_day(self):
+        return self.map(lambda v: int(v[8:10]))
+    def dt_day_name(self):
+        return self.map(day_name)
+    def to_frame(self, name=""):
+        let data = {}
+        data[name if name != "" else (self.name if self.name != "" else "0")] = self.values
+        return DataFrame(data)
+    def describe(self):
+        return self.to_frame().describe()
+    def show(self):
+        for i, v in enumerate(self.values):
+            ptprint(str(i) + "  " + _cell(v))
+
+# a value or a Series, as a list of the given length
+def _aligned(other, n):
+    if (is_list(other)):
+        if (len(other) != n):
+            error("the lengths do not match")
+        return other
+    if (is_text(other) or is_number(other)):
+        return [other] * n
+    if (other.size() != n):
+        error("the lengths do not match")
+    return other.values
+
+class DataFrame:
+    def init(self, data, columns=[]):
+        self.names = []
+        self.data = {}
+        self.labels = []
+        self.label_name = ""
+        if (is_dict(data)):
+            let n = -1
+            for name in data:
+                let values = data[name]
+                if (n >= 0 and len(values) != n):
+                    error("the columns must have the same length")
+                n = len(values)
+                self.names.append(name)
+                self.data[name] = values[:]
+        elif (len(data) > 0 and is_dict(data[0])):
+            self.names = columns[:]
+            if (len(columns) == 0):
+                for record in data:
+                    for name in record:
+                        if (name not in self.names):
+                            self.names.append(name)
+            for name in self.names:
+                self.data[name] = [record[name] if name in record else "" for record in data]
+        else:
+            self.names = columns[:]
+            if (len(columns) == 0 and len(data) > 0):
+                self.names = [str(i) for i in range(len(data[0]))]
+            for row in data:
+                if (len(row) != len(self.names)):
+                    error("every row needs a value for every column")
+            for i, name in enumerate(self.names):
+                self.data[name] = [row[i] for row in data]
+    def columns(self):
+        return self.names[:]
+    def len(self):
+        if (len(self.names) == 0):
+            return 0
+        return len(self.data[self.names[0]])
+    def size(self):
+        return self.len() * len(self.names)
+    def shape(self):
+        return (self.len(), len(self.names))
+    def _check(self, name):
+        if (name not in self.data):
+            error("column not found: " + name)
+    def col(self, name):
+        self._check(name)
+        return Series(self.data[name][:], name)
+    def row(self, i):
+        let out = {}
+        for name in self.names:
+            out[name] = self.data[name][i]
+        return out
+    def rows(self):
+        return [self.row(i) for i in range(self.len())]
+    def values(self):
+        return [[self.data[name][i] for name in self.names] for i in range(self.len())]
+    def _take(self, positions):
+        let out = {}
+        for name in self.names:
+            let column = self.data[name]
+            out[name] = [column[i] for i in positions]
+        let frame = DataFrame(out)
+        if (len(self.labels) > 0):
+            frame.labels = [self.labels[i] for i in positions]
+            frame.label_name = self.label_name
+        return frame
+    def select(self, names):
+        let out = {}
+        for name in _wanted(names):
+            self._check(name)
+            out[name] = self.data[name]
+        return self._keep(DataFrame(out))
+    def drop(self, names):
+        let gone = _wanted(names)
+        for name in gone:
+            self._check(name)
+        return self.select([n for n in self.names if n not in gone])
+    def rename(self, names):
+        let out = {}
+        for name in self.names:
+            out[names[name] if name in names else name] = self.data[name]
+        return self._keep(DataFrame(out))
+    def assign(self, name, value):
+        let out = {}
+        for n in self.names:
+            out[n] = self.data[n]
+        if (is_list(value)):
+            out[name] = value
+        elif (is_text(value) or is_number(value)):
+            out[name] = [value] * self.len()
+        else:
+            let made = []
+            try:
+                made = _aligned(value, self.len())
+            except:
+                made = [value(r) for r in self.rows()]
+            out[name] = made
+        return self._keep(DataFrame(out))
+    def head(self, n=5):
+        return self._take(range(min(n, self.len())))
+    def tail(self, n=5):
+        return self._take(range(max(self.len() - n, 0), self.len()))
+    def slice(self, start, stop):
+        return self._take(range(self.len())[start:stop])
+    def iloc(self, i):
+        return self.row(i)
+    # keep the rows: give a Series of True/False, or a function of a row
+    def where(self, condition):
+        let keep = []
+        try:
+            keep = _aligned(condition, self.len())
+        except:
+            keep = [condition(r) for r in self.rows()]
+        return self._take([i for i, k in enumerate(keep) if k])
+    def sort_values(self, by, ascending=True):
+        let names = _wanted(by)
+        let ways = ascending if is_list(ascending) else [ascending] * len(names)
+        let positions = range(self.len())
+        for k in range(len(names) - 1, -1, -1):
+            self._check(names[k])
+            let column = self.data[names[k]]
+            let now = [column[i] for i in positions]
+            positions = [positions[j] for j in _order(now, ways[k])]
+        return self._take(positions)
+    def nlargest(self, n, column):
+        return self.sort_values(column, False).head(n)
+    def nsmallest(self, n, column):
+        return self.sort_values(column).head(n)
+    def _key(self, i, names):
+        return str([self.data[n][i] for n in names])
+    def drop_duplicates(self, subset=[]):
+        let names = self.names if len(subset) == 0 else subset
+        let seen = {}
+        let keep = []
+        for i in range(self.len()):
+            let k = self._key(i, names)
+            if (k not in seen):
+                seen[k] = True
+                keep.append(i)
+        return self._take(keep)
+    def dropna(self):
+        return self._take([i for i in range(self.len()) if len([n for n in self.names if _missing(self.data[n][i])]) == 0])
+    def fillna(self, value):
+        let out = {}
+        for name in self.names:
+            out[name] = [value if _missing(v) else v for v in self.data[name]]
+        return self._keep(DataFrame(out))
+    def isna(self):
+        let out = {}
+        for name in self.names:
+            out[name] = [_missing(v) for v in self.data[name]]
+        return DataFrame(out)
+    def _each(self, how, numeric):
+        let out = {}
+        for name in self.names:
+            if (not numeric or _is_numeric(self.data[name])):
+                out[name] = _aggregate(how, self.data[name])
+        return out
+    def sum(self):
+        return self._each("sum", True)
+    def mean(self):
+        return self._each("mean", True)
+    def median(self):
+        return self._each("median", True)
+    def std(self):
+        return self._each("std", True)
+    def var(self):
+        return self._each("var", True)
+    def min(self):
+        return self._each("min", True)
+    def max(self):
+        return self._each("max", True)
+    def count(self):
+        return self._each("count", False)
+    def nunique(self):
+        return self._each("nunique", False)
+    def describe(self):
+        let out = {"stat": ["count", "mean", "std", "min", "25%", "50%", "75%", "max"]}
+        for name in self.names:
+            let v = self.data[name]
+            if (_is_numeric(v)):
+                out[name] = [_p_count(v), _p_mean(v), _p_std(v), _p_min(v), _p_quantile(v, 0.25), _p_quantile(v, 0.5), _p_quantile(v, 0.75), _p_max(v)]
+        return DataFrame(out)
+    def corr(self):
+        let names = [n for n in self.names if _is_numeric(self.data[n])]
+        let out = {"column": names}
+        for a in names:
+            let result = []
+            for b in names:
+                let x = []
+                let y = []
+                for p, q in zip(self.data[a], self.data[b]):
+                    if (not _missing(p) and not _missing(q)):
+                        x.append(p)
+                        y.append(q)
+                let mx = _p_mean(x)
+                let my = _p_mean(y)
+                let top = 0
+                let left = 0
+                let right = 0
+                for p, q in zip(x, y):
+                    top += (p - mx) * (q - my)
+                    left += (p - mx) ** 2
+                    right += (q - my) ** 2
+                result.append("" if left == 0 or right == 0 else top / sqrt(left * right))
+            out[a] = result
+        return DataFrame(out)
+    def apply(self, f):
+        return Series([f(r) for r in self.rows()])
+    def groupby(self, by):
+        return GroupBy(self, _wanted(by))
+    def merge(self, other, on, how="inner"):
+        if (how not in ["inner", "left", "right", "outer"]):
+            error("how must be inner, left, right or outer")
+        let keys = _wanted(on)
+        for k in keys:
+            self._check(k)
+            other._check(k)
+        let index = {}
+        for j in range(other.len()):
+            let k = other._key(j, keys)
+            if (k not in index):
+                index[k] = []
+            index[k].append(j)
+        let pairs = []
+        let used = {}
+        if (how == "right"):
+            let mine = {}
+            for i in range(self.len()):
+                let k = self._key(i, keys)
+                if (k not in mine):
+                    mine[k] = []
+                mine[k].append(i)
+            for j in range(other.len()):
+                let k = other._key(j, keys)
+                if (k in mine):
+                    for i in mine[k]:
+                        pairs.append((i, j))
+                else:
+                    pairs.append((-1, j))
+        else:
+            for i in range(self.len()):
+                let k = self._key(i, keys)
+                if (k in index):
+                    for j in index[k]:
+                        pairs.append((i, j))
+                        used[str(j)] = True
+                elif (how != "inner"):
+                    pairs.append((i, -1))
+            if (how == "outer"):
+                for j in range(other.len()):
+                    if (str(j) not in used):
+                        pairs.append((-1, j))
+                pairs.sort(key=lambda p: [self.data[n][p[0]] if p[0] >= 0 else other.data[n][p[1]] for n in keys])
+        let out = {}
+        let theirs = [n for n in other.names if n not in keys]
+        for name in self.names:
+            let title = name + "_x" if name in theirs else name
+            if (name in keys):
+                out[title] = [self.data[name][i] if i >= 0 else other.data[name][j] for i, j in pairs]
+            else:
+                out[title] = [self.data[name][i] if i >= 0 else "" for i, j in pairs]
+        for name in theirs:
+            let title = name + "_y" if name in self.names else name
+            out[title] = [other.data[name][j] if j >= 0 else "" for i, j in pairs]
+        return DataFrame(out)
+    def pivot_table(self, index, columns, values, aggfunc="mean"):
+        self._check(index)
+        self._check(columns)
+        self._check(values)
+        let down = _ordered(_unique(self.data[index]))
+        let across = _ordered(_unique(self.data[columns]))
+        let out = {index: down}
+        for c in across:
+            let column = []
+            for d in down:
+                let found = [self.data[values][i] for i in range(self.len()) if self.data[index][i] == d and self.data[columns][i] == c]
+                column.append("" if len(found) == 0 else _aggregate(aggfunc, found))
+            out[str(c)] = column
+        return DataFrame(out)
+    def melt(self, id_vars, value_vars=[]):
+        let ids = _wanted(id_vars)
+        let others = value_vars if len(value_vars) > 0 else [n for n in self.names if n not in ids]
+        let out = {}
+        for n in ids:
+            out[n] = self.data[n] * len(others)
+        let names = []
+        let found = []
+        for n in others:
+            self._check(n)
+            for v in self.data[n]:
+                names.append(n)
+                found.append(v)
+        out["variable"] = names
+        out["value"] = found
+        return DataFrame(out)
+    def sample(self, n=1):
+        let positions = range(self.len())
+        let picked = []
+        for i in range(min(n, len(positions))):
+            let j = i + int(random() * (len(positions) - i))
+            positions[i], positions[j] = positions[j], positions[i]
+            picked.append(positions[i])
+        return self._take(picked)
+    def to_dict(self):
+        let out = {}
+        for name in self.names:
+            out[name] = self.data[name][:]
+        return out
+    def to_csv(self, path, sep=","):
+        writefile(path, to_csv([self.names] + self.values(), sep))
+    def show(self, limit=60):
+        let n = min(self.len(), limit)
+        let widths = []
+        for name in self.names:
+            let w = len(name)
+            for v in self.data[name][:n]:
+                w = max(w, len(_cell(v)))
+            widths.append(w)
+        let labels = self._labels()
+        let side = 0
+        for i in range(n):
+            side = max(side, len(str(labels[i])))
+        ptprint(" " * side + "".join(["  " + _pad(name, w) for name, w in zip(self.names, widths)]))
+        for i in range(n):
+            ptprint(_pad(str(labels[i]), side) + "".join(["  " + _pad(_cell(self.data[name][i]), w) for name, w in zip(self.names, widths)]))
+        if (n < self.len()):
+            ptprint("... " + str(self.len()) + " rows")
+
+    # ---- index: labels for the rows
+    def _labels(self):
+        if (len(self.labels) == self.len()):
+            return self.labels
+        return range(self.len())
+    def _keep(self, frame):
+        frame.labels = self.labels
+        frame.label_name = self.label_name
+        return frame
+    def set_index(self, name):
+        self._check(name)
+        let out = self.drop(name)
+        out.labels = self.data[name][:]
+        out.label_name = name
+        return out
+    def reset_index(self):
+        if (len(self.labels) == 0):
+            return self.select(self.names)
+        let out = {}
+        out[self.label_name if self.label_name != "" else "index"] = self.labels[:]
+        for name in self.names:
+            out[name] = self.data[name]
+        return DataFrame(out)
+    def index(self):
+        return self._labels()[:]
+    def _position(self, label):
+        let labels = self._labels()
+        if (label not in labels):
+            error("label not found: " + str(label))
+        return labels.index(label)
+    def loc(self, label, column=""):
+        if (is_list(label)):
+            return self._take([self._position(x) for x in label])
+        let i = self._position(label)
+        if (column == ""):
+            return self.row(i)
+        self._check(column)
+        return self.data[column][i]
+    def at(self, label, column):
+        return self.loc(label, column)
+    def set_value(self, label, column, value):
+        self._check(column)
+        self.data[column][self._position(label)] = value
+    def sort_index(self, ascending=True):
+        return self._take(_order(self._labels(), ascending))
+    # ---- cleaning and reshaping
+    def _columns(self, f):
+        let out = {}
+        for name in self.names:
+            out[name] = f(Series(self.data[name], name)).values
+        return self._keep(DataFrame(out))
+    def ffill(self):
+        return self._columns(lambda s: s.ffill())
+    def bfill(self):
+        return self._columns(lambda s: s.bfill())
+    def replace(self, old, new):
+        return self._columns(lambda s: s.replace(old, new))
+    def notna(self):
+        return self._columns(lambda s: s.notna())
+    def isnull(self):
+        return self.isna()
+    def astype(self, kinds):
+        let out = {}
+        for name in self.names:
+            out[name] = self.data[name]
+        if (is_text(kinds)):
+            for name in self.names:
+                out[name] = Series(self.data[name]).astype(kinds).values
+        else:
+            for name in kinds:
+                self._check(name)
+                out[name] = Series(self.data[name]).astype(kinds[name]).values
+        return self._keep(DataFrame(out))
+    def cumsum(self):
+        let numbers = self.select([n for n in self.names if _is_numeric(self.data[n])])
+        return numbers._columns(lambda s: s.cumsum())
+    def quantile(self, q=0.5):
+        let out = {}
+        for name in self.names:
+            if (_is_numeric(self.data[name])):
+                out[name] = _p_quantile(self.data[name], q)
+        return out
+    def prod(self):
+        let out = {}
+        for name in self.names:
+            if (_is_numeric(self.data[name])):
+                out[name] = Series(self.data[name]).prod()
+        return out
+    def transpose(self):
+        let labels = self._labels()
+        let out = {"column": self.names[:]}
+        for i in range(self.len()):
+            out[str(labels[i])] = [self.data[name][i] for name in self.names]
+        return DataFrame(out)
+    def value_counts(self, column):
+        return self.col(column).value_counts()
+    def isin(self, values):
+        return self._columns(lambda s: s.isin(values))
+    def info(self):
+        ptprint("rows: " + str(self.len()) + ", columns: " + str(len(self.names)))
+        for name in self.names:
+            let values = self.data[name]
+            let kind = "text"
+            if (_is_numeric(values)):
+                kind = "number"
+            ptprint("  " + name + "  " + str(len(_present(values))) + " non-null  " + kind)
+    def to_json(self, path=""):
+        let text = to_json(self.rows())
+        if (path != ""):
+            writefile(path, text)
+            return
+        return text
+    def to_markdown(self):
+        let lines = ["| " + " | ".join(self.names) + " |", "|" + "---|" * len(self.names)]
+        for i in range(self.len()):
+            lines.append("| " + " | ".join([_cell(self.data[n][i]) for n in self.names]) + " |")
+        return "\n".join(lines)
+
+class Rolling:
+    def init(self, series, window, need):
+        if (window < 1):
+            error("the window must be at least 1")
+        self.series = series
+        self.window = window
+        self.need = need
+    def _each(self, f):
+        let values = self.series.values
+        let out = []
+        for i in range(len(values)):
+            let part = _present(values[max(i - self.window + 1, 0):i + 1])
+            if (len(part) < self.need or len(part) == 0):
+                out.append("")
+            else:
+                out.append(f(part))
+        return Series(out, self.series.name)
+    def sum(self):
+        return self._each(_p_sum)
+    def mean(self):
+        return self._each(_p_mean)
+    def min(self):
+        return self._each(_p_min)
+    def max(self):
+        return self._each(_p_max)
+    def median(self):
+        return self._each(_p_median)
+    def std(self):
+        return self._each(_p_std)
+
+class GroupBy:
+    def init(self, frame, keys):
+        self.frame = frame
+        self.keys = keys
+        for k in keys:
+            frame._check(k)
+        let found = {}
+        let labels = []
+        let members = []
+        for i in range(frame.len()):
+            let k = frame._key(i, keys)
+            if (k not in found):
+                found[k] = len(labels)
+                labels.append([frame.data[n][i] for n in keys])
+                members.append([])
+            members[found[k]].append(i)
+        let order = range(len(labels))
+        order.sort(key=lambda g: labels[g])
+        self.labels = [labels[g] for g in order]
+        self.members = [members[g] for g in order]
+    def _build(self, plan):
+        let out = {}
+        for i, key in enumerate(self.keys):
+            out[key] = [label[i] for label in self.labels]
+        for title, column, how in plan:
+            let source = self.frame.data[column]
+            out[title] = [_aggregate(how, [source[i] for i in rows]) for rows in self.members]
+        return DataFrame(out)
+    def _all(self, how, numeric):
+        let names = [n for n in self.frame.names if n not in self.keys]
+        if (numeric):
+            names = [n for n in names if _is_numeric(self.frame.data[n])]
+        return self._build([(n, n, how) for n in names])
+    def sum(self):
+        return self._all("sum", True)
+    def mean(self):
+        return self._all("mean", True)
+    def median(self):
+        return self._all("median", True)
+    def std(self):
+        return self._all("std", True)
+    def var(self):
+        return self._all("var", True)
+    def min(self):
+        return self._all("min", False)
+    def max(self):
+        return self._all("max", False)
+    def count(self):
+        return self._all("count", False)
+    def first(self):
+        return self._all("first", False)
+    def last(self):
+        return self._all("last", False)
+    def nunique(self):
+        return self._all("nunique", False)
+    def size(self):
+        let out = self._build([])
+        return out.assign("size", [len(rows) for rows in self.members])
+    # agg({"age": "mean", "score": ["min", "max"]})
+    def agg(self, spec):
+        let plan = []
+        for column in spec:
+            self.frame._check(column)
+            if (is_list(spec[column])):
+                for how in spec[column]:
+                    plan.append((column + "_" + how, column, how))
+            else:
+                plan.append((column, column, spec[column]))
+        return self._build(plan)
+
 def _value(s):
+    let t = s.strip()
+    if (t == "" or t == "NaN"):
+        return ""
     try:
-        return int(s)
+        return int(t)
     except:
         try:
-            return float(s)
+            return float(t)
         except:
             return s
+def pd_DataFrame(data, columns=[]):
+    return DataFrame(data, columns)
+def pd_Series(values, name=""):
+    return Series(values, name)
+def pd_frame_csv(path, sep=","):
+    let rows = read_csv(path, sep)
+    if (len(rows) == 0):
+        error("the file is empty")
+    let out = {}
+    for i, name in enumerate(rows[0]):
+        out[name] = [_value(r[i]) if i < len(r) else "" for r in rows[1:]]
+    return DataFrame(out)
+def pd_concat(frames, axis=0):
+    if (axis == 1):
+        let out = {}
+        let n = 0
+        for f in frames:
+            n = max(n, f.len())
+        for f in frames:
+            for name in f.names:
+                let title = name
+                while (title in out):
+                    title += "_2"
+                out[title] = f.data[name] + [""] * (n - f.len())
+        return DataFrame(out)
+    let names = []
+    for f in frames:
+        for n in f.names:
+            if (n not in names):
+                names.append(n)
+    let out = {}
+    for n in names:
+        let column = []
+        for f in frames:
+            if (n in f.data):
+                column = column + f.data[n]
+            else:
+                column = column + [""] * f.len()
+        out[n] = column
+    return DataFrame(out)
+
+# older functions, kept for old programs
 def pd_read_csv(path):
-    let rows = read_csv(path)
-    let table = []
-    for (let r = 1, r < len(rows), r++):
-        let record = {}
-        for (let c = 0, c < len(rows[0]), c++):
-            record[rows[0][c]] = _value(rows[r][c])
-        table.append(record)
-    return table
+    let frame = pd_frame_csv(path)
+    return frame.rows()
 def pd_group_sum(path, key, value):
     let totals = {}
     for record in pd_read_csv(path):
@@ -3119,9 +5898,7 @@ def pd_describe(path):
     if (len(table) == 0):
         return result
     for name in table[0]:
-        let values = []
-        for record in table:
-            values.append(record[name])
+        let values = [record[name] for record in table]
         try:
             result[name] = {"count": len(values), "mean": sum(values) / len(values), "min": min(values), "max": max(values)}
         except:
@@ -3132,6 +5909,48 @@ def pd_to_csv(table, path):
     for record in table:
         rows.append(record.values())
     writefile(path, to_csv(rows))
+
+def pd_read_json(path):
+    return DataFrame(from_json(readfile(path)))
+def pd_isna(v):
+    return _missing(v)
+def pd_to_numeric(series):
+    return Series([_value(v) if is_text(v) else v for v in series.values], series.name)
+def pd_to_datetime(series):
+    let out = []
+    for v in series.values:
+        if (_missing(v)):
+            out.append("")
+        else:
+            let p = v.replace("/", "-").split("-")
+            if (len(p) != 3):
+                error("a date must look like 2026-12-31")
+            out.append(make_date(int(p[0]), int(p[1]), int(p[2])))
+    return Series(out, series.name)
+def pd_cut(series, bins, labels=[]):
+    let out = []
+    for v in series.values:
+        let found = ""
+        if (not _missing(v)):
+            for i in range(len(bins) - 1):
+                if (v > bins[i] and v <= bins[i + 1]):
+                    found = labels[i] if len(labels) > 0 else "(" + str(bins[i]) + ", " + str(bins[i + 1]) + "]"
+                    break
+        out.append(found)
+    return Series(out, series.name)
+def pd_get_dummies(frame, column):
+    let out = frame.drop(column)
+    let values = frame.col(column).values
+    for u in _ordered(_unique(_present(values))):
+        out = out.assign(column + "_" + str(u), [v == u for v in values])
+    return out
+def pd_crosstab(rows, columns):
+    let down = _ordered(_unique(_present(rows.values)))
+    let across = _ordered(_unique(_present(columns.values)))
+    let out = {rows.name: down}
+    for c in across:
+        out[str(c)] = [len([1 for a, b in zip(rows.values, columns.values) if a == d and b == c]) for d in down]
+    return DataFrame(out)
 )PTN"},
     {"database", R"PTN(import json
 def db_all(file):
@@ -3159,31 +5978,61 @@ def db_delete(file, key, value):
     writefile(file, to_json(kept))
     return removed
 )PTN"},
-    {"csv", R"PTN(def parse_csv(text):
+    {"csv", R"PTN(def _csv_quoted(text, sep):
     let rows = []
-    for line in text.split("\n"):
-        if (line != ""):
-            rows.append(line.split(","))
+    let row = []
+    let field = ""
+    let inside = False
+    let i = 0
+    let n = len(text)
+    while (i < n):
+        let c = text[i]
+        if (inside):
+            if (c == '"'):
+                if (i + 1 < n and text[i + 1] == '"'):
+                    field += '"'
+                    i++
+                else:
+                    inside = False
+            else:
+                field += c
+        elif (c == '"' and field == ""):
+            inside = True
+        elif (c == sep):
+            row.append(field)
+            field = ""
+        elif (c == "\n"):
+            row.append(field)
+            rows.append(row)
+            row = []
+            field = ""
+        elif (c != "\r"):
+            field += c
+        i++
+    if (field != "" or len(row) > 0):
+        row.append(field)
+        rows.append(row)
     return rows
-def read_csv(path):
-    return parse_csv(readfile(path))
-def to_csv(rows):
+def parse_csv(text, sep=","):
+    if ('"' in text):
+        return _csv_quoted(text, sep)
+    return [line.rstrip("\r").split(sep) for line in text.split("\n") if line.rstrip("\r") != ""]
+def read_csv(path, sep=","):
+    return parse_csv(readfile(path), sep)
+def _csv_field(v, sep):
+    let s = str(v)
+    if (sep in s or '"' in s or "\n" in s):
+        return '"' + s.replace('"', '""') + '"'
+    return s
+def to_csv(rows, sep=","):
     let out = ""
     for row in rows:
-        let line = ""
-        for (let i = 0, i < len(row), i++):
-            if (i > 0):
-                line = line + ","
-            line = line + str(row[i])
-        out = out + line + "\n"
+        out += sep.join([_csv_field(v, sep) for v in row]) + "\n"
     return out
 def csv_column(rows, name):
-    for (let i = 0, i < len(rows[0]), i++):
-        if (rows[0][i] == name):
-            let values = []
-            for (let r = 1, r < len(rows), r++):
-                values.append(rows[r][i])
-            return values
+    for i, title in enumerate(rows[0]):
+        if (title == name):
+            return [row[i] for row in rows[1:]]
     error("column not found: " + name)
 )PTN"},
     {"turtle", R"PTN(import game
@@ -3222,6 +6071,62 @@ def goto(x, y):
     _y = ny
 def dot(r):
     _pen.circle(_x, _y, r, _color)
+let _heading_state = {"fill": "black", "path": [], "filling": False}
+def fd(d):
+    forward(d)
+def bk(d):
+    back(d)
+def lt(a):
+    left(a)
+def rt(a):
+    right(a)
+def pu():
+    penup()
+def pd():
+    pendown()
+def setheading(a):
+    global _angle
+    _angle = a
+def heading():
+    return _angle % 360
+def position():
+    return (round(_x - 150, 4), round(150 - _y, 4))
+def home():
+    goto(0, 0)
+    setheading(0)
+def color(c):
+    pencolor(c)
+    fillcolor(c)
+def fillcolor(c):
+    _heading_state["fill"] = c
+def circle(radius, extent=360):
+    let steps = max(int(abs(extent) / 10), 1)
+    let turn = extent / steps
+    let chord = 2 * radius * sin(abs(turn) * pi / 360)
+    if (radius < 0):
+        turn = -turn
+        chord = -chord
+    for i in range(steps):
+        left(turn / 2)
+        forward(chord)
+        left(turn / 2)
+        if (_heading_state["filling"]):
+            _heading_state["path"].append((_x, _y))
+def square(side):
+    for i in range(4):
+        forward(side)
+        left(90)
+def polygon(sides, side):
+    for i in range(sides):
+        forward(side)
+        left(360 / sides)
+def write(s):
+    _pen.text(_x, _y, str(s), _color)
+def clear():
+    _pen.clear()
+    _pen.fill("white")
+def speed(n):
+    return
 )PTN"},
     {"plot", R"PTN(import game
 let _fig = Screen(320, 240)
@@ -3267,49 +6172,757 @@ def scatter(xs, ys):
 def show():
     return
 )PTN"},
-    {"matplotlib", R"PTN(import game
-let _fig = Screen(320, 240)
-_fig.fill("white")
+    {"matplotlib", R"PTN(# matplotlib written in Pristern: draws to SVG (savefig) or to a game screen (show)
+let _plt = {"w": 640, "h": 480, "axes": [], "cur": 0, "title": ""}
+let _plt_colors = ["#1f77b4", "#ff7f0e", "#2ca02c", "#d62728", "#9467bd", "#8c564b", "#e377c2", "#7f7f7f", "#bcbd22", "#17becf"]
+let _plt_names = {"b": "#0000ff", "g": "#008000", "r": "#ff0000", "c": "#00bfbf", "m": "#bf00bf", "y": "#bfbf00", "k": "#000000", "w": "#ffffff", "blue": "#0000ff", "green": "#008000", "red": "#ff0000", "black": "#000000", "white": "#ffffff", "orange": "#ffa500", "purple": "#800080", "gray": "#808080", "grey": "#808080", "yellow": "#ffff00", "pink": "#ffc0cb", "brown": "#a52a2a", "cyan": "#00ffff", "magenta": "#ff00ff", "navy": "#000080", "teal": "#008080", "olive": "#808000", "gold": "#ffd700", "skyblue": "#87ceeb", "lime": "#00ff00"}
+
+def _plt_new_axes(rows, cols, index):
+    return {"rows": rows, "cols": cols, "index": index, "items": [], "title": "", "xlabel": "", "ylabel": "", "xlim": [], "ylim": [], "xticks": [], "xnames": [], "yticks": [], "ynames": [], "grid": False, "legend": False, "where": "upper right", "xlog": False, "ylog": False, "cats": [], "next": 0, "bar": False}
+def _plt_ax():
+    if (len(_plt["axes"]) == 0):
+        _plt["axes"].append(_plt_new_axes(1, 1, 1))
+        _plt["cur"] = 0
+    return _plt["axes"][_plt["cur"]]
+def _plt_color(c):
+    let ax = _plt_ax()
+    if (c == ""):
+        let chosen = _plt_colors[ax["next"] % 10]
+        ax["next"] = ax["next"] + 1
+        return chosen
+    if (c in _plt_names):
+        return _plt_names[c]
+    if (len(c) == 2 and c[0] == "C" and c[1].isdigit()):
+        return _plt_colors[int(c[1])]
+    return c
+def _plt_list(v):
+    if (is_list(v)):
+        return v[:]
+    if (is_number(v) or is_text(v)):
+        return [v]
+    return v.tolist()
+# text values on the x axis become positions 0, 1, 2 ...
+def _plt_x(values):
+    let out = _plt_list(values)
+    if (len(out) == 0 or not is_text(out[0])):
+        return out
+    let cats = _plt_ax()["cats"]
+    let places = []
+    for name in out:
+        if (name not in cats):
+            cats.append(name)
+        places.append(cats.index(name))
+    return places
+def _plt_same(x, y):
+    if (len(x) != len(y)):
+        error("x and y must have the same length")
+def _plt_add(item):
+    _plt_ax()["items"].append(item)
+
+# ---- figure
+def figure(figsize=[6.4, 4.8]):
+    _plt["w"] = int(figsize[0] * 100)
+    _plt["h"] = int(figsize[1] * 100)
+    _plt["axes"] = []
+    _plt["cur"] = 0
+    _plt["title"] = ""
+def close():
+    figure()
+def clf():
+    _plt["axes"] = []
+    _plt["cur"] = 0
+    _plt["title"] = ""
+def cla():
+    let ax = _plt_ax()
+    _plt["axes"][_plt["cur"]] = _plt_new_axes(ax["rows"], ax["cols"], ax["index"])
+def subplot(rows, cols, index):
+    if (index < 1 or index > rows * cols):
+        error("subplot index out of range")
+    for i, ax in enumerate(_plt["axes"]):
+        if (ax["rows"] == rows and ax["cols"] == cols and ax["index"] == index):
+            _plt["cur"] = i
+            return
+    _plt["axes"].append(_plt_new_axes(rows, cols, index))
+    _plt["cur"] = len(_plt["axes"]) - 1
+def tight_layout():
+    return
+def suptitle(t):
+    _plt["title"] = str(t)
 def title(t):
-    _fig.text(12, 20, t, "black")
-def _range(values):
+    let ax = _plt_ax()
+    ax["title"] = str(t)
+def xlabel(t):
+    let ax = _plt_ax()
+    ax["xlabel"] = str(t)
+def ylabel(t):
+    let ax = _plt_ax()
+    ax["ylabel"] = str(t)
+def xlim(low, high):
+    let ax = _plt_ax()
+    ax["xlim"] = [low, high]
+def ylim(low, high):
+    let ax = _plt_ax()
+    ax["ylim"] = [low, high]
+def xticks(places, labels=[]):
+    let ax = _plt_ax()
+    ax["xticks"] = _plt_x(places)
+    ax["xnames"] = [str(v) for v in (labels if len(labels) > 0 else places)]
+def yticks(places, labels=[]):
+    let ax = _plt_ax()
+    ax["yticks"] = _plt_list(places)
+    ax["ynames"] = [str(v) for v in (labels if len(labels) > 0 else places)]
+def xscale(kind):
+    let ax = _plt_ax()
+    ax["xlog"] = kind == "log"
+def yscale(kind):
+    let ax = _plt_ax()
+    ax["ylog"] = kind == "log"
+def grid(on=True):
+    let ax = _plt_ax()
+    ax["grid"] = on
+def legend(labels=[], loc="upper right"):
+    let ax = _plt_ax()
+    ax["legend"] = True
+    ax["where"] = loc
+    let k = 0
+    for item in ax["items"]:
+        if (k >= len(labels)):
+            break
+        if (item["kind"] in ["line", "scatter", "bar", "barh", "fill", "step"]):
+            item["label"] = labels[k]
+            k++
+
+# ---- plotting
+def plot(x, y="_none", fmt="", color="", label="", linewidth=1.5, linestyle="", marker="", markersize=6):
+    if (is_text(y) and y != "_none"):
+        fmt = y
+        y = "_none"
+    let ys = []
+    let xs = []
+    if (is_text(y)):
+        ys = _plt_list(x)
+        xs = range(len(ys))
+    else:
+        xs = _plt_x(x)
+        ys = _plt_list(y)
+    _plt_same(xs, ys)
+    let style = linestyle
+    let mark = marker
+    let rest = fmt
+    for s in ["--", "-.", ":", "-"]:
+        if (s in rest):
+            if (style == ""):
+                style = s
+            rest = rest.replace(s, "")
+            break
+    for m in ["o", "s", "^", "x", "+", ".", "*", "D"]:
+        if (m in rest):
+            if (mark == ""):
+                mark = m
+            rest = rest.replace(m, "")
+            break
+    if (color == "" and rest != ""):
+        color = rest
+    if (style == ""):
+        style = "none" if mark != "" and fmt != "" else "-"
+    _plt_add({"kind": "line", "x": xs, "y": ys, "color": _plt_color(color), "label": label, "width": linewidth, "style": style, "marker": mark, "size": markersize})
+def semilogy(x, y, fmt="", color="", label=""):
+    plot(x, y, fmt, color, label)
+    yscale("log")
+def semilogx(x, y, fmt="", color="", label=""):
+    plot(x, y, fmt, color, label)
+    xscale("log")
+def loglog(x, y, fmt="", color="", label=""):
+    plot(x, y, fmt, color, label)
+    xscale("log")
+    yscale("log")
+def scatter(x, y, color="", s=36, label="", marker="o", c=""):
+    let xs = _plt_x(x)
+    let ys = _plt_list(y)
+    _plt_same(xs, ys)
+    _plt_add({"kind": "scatter", "x": xs, "y": ys, "color": _plt_color(color if c == "" else c), "label": label, "marker": marker, "size": sqrt(s)})
+def _plt_bars(kind, x, height, width, color, label, bottom):
+    let xs = []
+    let hs = []
+    if (is_text(height)):
+        hs = _plt_list(x)
+        xs = range(len(hs))
+    else:
+        xs = _plt_x(x)
+        hs = _plt_list(height)
+    _plt_same(xs, hs)
+    let base = bottom if is_list(bottom) else [bottom] * len(hs)
+    let colors = []
+    if (is_list(color)):
+        colors = [_plt_color(c) for c in color]
+    else:
+        colors = [_plt_color(color)]
+    _plt_add({"kind": kind, "x": xs, "y": hs, "base": base, "wide": width, "colors": colors, "color": colors[0], "label": label})
+def bar(x, height="_none", width=0.8, color="", label="", bottom=0):
+    _plt_bars("bar", x, height, width, color, label, bottom)
+def barh(y, width="_none", height=0.8, color="", label="", left=0):
+    _plt_bars("barh", y, width, height, color, label, left)
+def hist(data, bins=10, color="", label="", density=False):
+    let values = _plt_list(data)
     if (len(values) == 0):
         error("there is nothing to plot")
-    let low = min(min(values), 0)
-    let high = max(max(values), 0)
-    if (low == high):
-        high = low + 1
-    _fig.line(30, 30, 30, 220, "gray")
-    _fig.text(4, 44, str(round(high, 1)), "gray")
-    _fig.text(4, 236, str(round(low, 1)), "gray")
-    return [low, high]
-def _height(v, limits):
-    return 220 - (v - limits[0]) * 180 / (limits[1] - limits[0])
-def plot(values):
-    let limits = _range(values)
-    let step = 270 / max(len(values) - 1, 1)
-    for (let i = 0, i < len(values), i++):
-        let y = _height(values[i], limits)
-        _fig.circle(35 + i * step, y, 4, "blue")
+    let low = min(values)
+    let high = max(values)
+    let edges = []
+    if (is_list(bins)):
+        edges = bins
+    else:
+        if (low == high):
+            low -= 0.5
+            high += 0.5
+        let w = (high - low) / bins
+        edges = [low + i * w for i in range(bins)] + [high]
+    let n = len(edges) - 1
+    let counts = [0] * n
+    for v in values:
+        if (v < edges[0] or v > edges[n]):
+            continue
+        let k = 0
+        while (k < n - 1 and v >= edges[k + 1]):
+            k++
+        counts[k] += 1
+    if (density):
+        let total = sum(counts)
+        for i in range(n):
+            counts[i] = counts[i] / (total * (edges[i + 1] - edges[i]))
+    let widths = [edges[i + 1] - edges[i] for i in range(n)]
+    let chosen = _plt_color(color)
+    _plt_add({"kind": "bar", "x": [(edges[i] + edges[i + 1]) / 2 for i in range(n)], "y": counts, "base": [0] * n, "wide": widths, "colors": [chosen], "color": chosen, "label": label})
+def fill_between(x, y1, y2=0, color="", label="", alpha=0.4):
+    let xs = _plt_x(x)
+    let top = _plt_list(y1)
+    _plt_same(xs, top)
+    let low = y2 if is_list(y2) else [y2] * len(top)
+    _plt_add({"kind": "fill", "x": xs, "y": top, "base": low, "color": _plt_color(color), "label": label, "alpha": alpha})
+def step(x, y, color="", label="", where="pre"):
+    let xs = _plt_x(x)
+    let ys = _plt_list(y)
+    _plt_same(xs, ys)
+    let px = []
+    let py = []
+    for i in range(len(xs)):
         if (i > 0):
-            _fig.line(35 + (i - 1) * step, _height(values[i - 1], limits), 35 + i * step, y, "blue")
-def bar(values):
-    let limits = _range(values)
-    let width = 280 / len(values)
-    let zero = _height(0, limits)
-    for (let i = 0, i < len(values), i++):
-        let y = _height(values[i], limits)
-        _fig.rect(35 + i * width, min(y, zero), width * 0.7, abs(zero - y), "orange")
-def scatter(xs, ys):
-    let limits = _range(ys)
-    let start = min(xs)
-    let span = max(xs) - start
-    if (span == 0):
-        span = 1
-    for (let i = 0, i < len(xs), i++):
-        _fig.circle(35 + (xs[i] - start) * 270 / span, _height(ys[i], limits), 4, "red")
+            if (where == "pre"):
+                px.append(xs[i - 1])
+                py.append(ys[i])
+            else:
+                px.append(xs[i])
+                py.append(ys[i - 1])
+        px.append(xs[i])
+        py.append(ys[i])
+    _plt_add({"kind": "line", "x": px, "y": py, "color": _plt_color(color), "label": label, "width": 1.5, "style": "-", "marker": "", "size": 6})
+def stem(x, y="_none", color=""):
+    let xs = []
+    let ys = []
+    if (is_text(y)):
+        ys = _plt_list(x)
+        xs = range(len(ys))
+    else:
+        xs = _plt_x(x)
+        ys = _plt_list(y)
+    _plt_same(xs, ys)
+    _plt_add({"kind": "stem", "x": xs, "y": ys, "color": _plt_color(color)})
+def errorbar(x, y, yerr=0, color="", label="", fmt="o"):
+    let xs = _plt_x(x)
+    let ys = _plt_list(y)
+    _plt_same(xs, ys)
+    let errors = yerr if is_list(yerr) else [yerr] * len(ys)
+    let chosen = _plt_color(color)
+    _plt_add({"kind": "error", "x": xs, "y": ys, "err": errors, "color": chosen})
+    _plt_add({"kind": "line", "x": xs, "y": ys, "color": chosen, "label": label, "width": 1.5, "style": "-" if "-" in fmt else "none", "marker": "o" if "o" in fmt else "", "size": 6})
+def axhline(y=0, color="k", linestyle="-"):
+    _plt_add({"kind": "hline", "at": y, "color": _plt_color(color), "style": linestyle})
+def axvline(x=0, color="k", linestyle="-"):
+    _plt_add({"kind": "vline", "at": x, "color": _plt_color(color), "style": linestyle})
+def text(x, y, s, color="k"):
+    _plt_add({"kind": "text", "x": x, "y": y, "text": str(s), "color": _plt_color(color)})
+def annotate(s, xy, xytext=[]):
+    if (len(xytext) == 0):
+        text(xy[0], xy[1], s)
+        return
+    _plt_add({"kind": "arrow", "x": xytext[0], "y": xytext[1], "tox": xy[0], "toy": xy[1], "color": "#000000"})
+    text(xytext[0], xytext[1], s)
+def pie(x, labels=[], colors=[], autopct="", startangle=0):
+    let values = _plt_list(x)
+    for v in values:
+        if (v < 0):
+            error("pie values cannot be negative")
+    if (sum(values) == 0):
+        error("there is nothing to plot")
+    let chosen = [_plt_color(colors[i % len(colors)]) if len(colors) > 0 else _plt_colors[i % 10] for i in range(len(values))]
+    _plt_add({"kind": "pie", "y": values, "names": labels, "colors": chosen, "pct": autopct, "start": startangle})
+def boxplot(data, labels=[]):
+    let groups = data
+    if (len(data) > 0 and not is_list(data[0])):
+        groups = [data]
+    let boxes = []
+    for g in groups:
+        let v = _plt_list(g)
+        v.sort()
+        let q = []
+        for part in [0.25, 0.5, 0.75]:
+            let at = (len(v) - 1) * part
+            let low = int(floor(at))
+            q.append(v[low] + (v[int(ceil(at))] - v[low]) * (at - low))
+        let reach = 1.5 * (q[2] - q[0])
+        let inside = [a for a in v if a >= q[0] - reach and a <= q[2] + reach]
+        boxes.append({"q1": q[0], "median": q[1], "q3": q[2], "low": min(inside), "high": max(inside), "out": [a for a in v if a not in inside]})
+    let ax = _plt_ax()
+    ax["xticks"] = range(1, len(boxes) + 1)
+    ax["xnames"] = [str(labels[i]) if i < len(labels) else str(i + 1) for i in range(len(boxes))]
+    _plt_add({"kind": "box", "boxes": boxes, "color": "#000000"})
+def imshow(data, cmap="viridis"):
+    let rows = [_plt_list(r) for r in data]
+    if (len(rows) == 0 or len(rows[0]) == 0):
+        error("there is nothing to plot")
+    _plt_add({"kind": "image", "data": rows, "cmap": cmap, "bar": False})
+def colorbar():
+    let found = False
+    for item in _plt_ax()["items"]:
+        if (item["kind"] == "image"):
+            item["bar"] = True
+            found = True
+    if (not found):
+        error("colorbar needs imshow first")
+
+# ---- layout
+def _plt_digit(n):
+    return "0123456789abcdef"[n]
+def _plt_hex(rgb):
+    let out = "#"
+    for v in rgb:
+        let n = int(round(v))
+        out += _plt_digit(n // 16) + _plt_digit(n % 16)
+    return out
+def _plt_shade(cmap, t):
+    let stops = [[68, 1, 84], [59, 82, 139], [33, 145, 140], [94, 201, 98], [253, 231, 37]]
+    if (cmap == "gray"):
+        stops = [[0, 0, 0], [255, 255, 255]]
+    elif (cmap == "hot"):
+        stops = [[11, 0, 0], [255, 0, 0], [255, 255, 0], [255, 255, 255]]
+    let at = t * (len(stops) - 1)
+    let i = min(int(floor(at)), len(stops) - 2)
+    return _plt_hex([stops[i][k] + (stops[i + 1][k] - stops[i][k]) * (at - i) for k in range(3)])
+def _plt_label(v, size):
+    let digits = 0
+    let s = size
+    while (digits < 10 and abs(s - round(s)) > 0.000001 * s):
+        s *= 10
+        digits++
+    if (digits == 0):
+        return str(int(round(v)))
+    return str(round(v, digits))
+# round tick places between low and high
+def _plt_ticks(low, high):
+    let raw = (high - low) / 6
+    let mag = 10 ** floor(log10(raw))
+    let ratio = raw / mag
+    let size = mag * 10
+    for nice in [1, 2, 2.5, 5]:
+        if (ratio <= nice):
+            size = mag * nice
+            break
+    let out = []
+    let k = ceil(low / size - 0.000001)
+    while (k * size <= high + size * 0.000001):
+        out.append((k * size, _plt_label(k * size, size)))
+        k++
+    return out
+def _plt_bounds(ax):
+    let xs = []
+    let ys = []
+    let flat_x = False
+    let flat_y = False
+    let tight = False
+    for item in ax["items"]:
+        let kind = item["kind"]
+        if (kind in ["line", "scatter", "stem", "error", "fill"]):
+            xs += item["x"]
+            ys += item["y"]
+            if (kind == "stem"):
+                ys.append(0)
+                flat_y = True
+            if (kind == "fill"):
+                ys += item["base"]
+            if (kind == "error"):
+                ys += [a + b for a, b in zip(item["y"], item["err"])]
+                ys += [a - b for a, b in zip(item["y"], item["err"])]
+        elif (kind == "bar" or kind == "barh"):
+            let along = []
+            let across = []
+            for i in range(len(item["x"])):
+                let w = item["wide"][i] if is_list(item["wide"]) else item["wide"]
+                along += [item["x"][i] - w / 2, item["x"][i] + w / 2]
+                across += [item["base"][i], item["base"][i] + item["y"][i]]
+            if (kind == "bar"):
+                xs += along
+                ys += across
+                flat_y = True
+            else:
+                ys += along
+                xs += across
+                flat_x = True
+        elif (kind == "hline"):
+            ys.append(item["at"])
+        elif (kind == "vline"):
+            xs.append(item["at"])
+        elif (kind == "box"):
+            for i, b in enumerate(item["boxes"]):
+                xs += [i + 0.5, i + 1.5]
+                ys += [b["low"], b["high"]]
+                ys += b["out"]
+        elif (kind == "image"):
+            xs += [-0.5, len(item["data"][0]) - 0.5]
+            ys += [-0.5, len(item["data"]) - 0.5]
+            tight = True
+    return (_plt_limit(xs, ax["xlim"], ax["xlog"], flat_x, tight), _plt_limit(ys, ax["ylim"], ax["ylog"], flat_y, tight))
+def _plt_limit(values, fixed, is_log, sticky, tight):
+    if (is_log):
+        values = [log10(v) for v in values if v > 0]
+    let low = 0
+    let high = 1
+    if (len(values) > 0):
+        low = min(values)
+        high = max(values)
+    if (low == high):
+        low -= 0.5
+        high += 0.5
+    let margin = 0 if tight else (high - low) * 0.05
+    let bottom = low if sticky and low == 0 else low - margin
+    let top = high if sticky and high == 0 else high + margin
+    if (len(fixed) == 2):
+        bottom = log10(fixed[0]) if is_log else fixed[0]
+        top = log10(fixed[1]) if is_log else fixed[1]
+    return (bottom, top)
+
+# drawing commands: ["line", points, color, width, style] ["rect", x, y, w, h, color, opacity] ["poly", points, color, opacity] ["dot", x, y, r, color] ["text", x, y, text, color, anchor, size, turn]
+def _plt_marker(out, kind, x, y, size, color):
+    let r = size / 2
+    if (kind == "o" or kind == ""):
+        out.append(["dot", x, y, r, color])
+    elif (kind == "."):
+        out.append(["dot", x, y, r / 2, color])
+    elif (kind == "s"):
+        out.append(["rect", x - r, y - r, size, size, color, 1])
+    elif (kind == "^"):
+        out.append(["poly", [(x, y - r), (x + r, y + r), (x - r, y + r)], color, 1])
+    elif (kind == "D"):
+        out.append(["poly", [(x, y - r), (x + r, y), (x, y + r), (x - r, y)], color, 1])
+    elif (kind == "*"):
+        let points = []
+        for k in range(10):
+            let far = r * 1.4 if k % 2 == 0 else r * 0.55
+            let angle = pi * k / 5 - pi / 2
+            points.append((x + far * cos(angle), y + far * sin(angle)))
+        out.append(["poly", points, color, 1])
+    elif (kind == "x"):
+        out.append(["line", [(x - r, y - r), (x + r, y + r)], color, 1.5, "-"])
+        out.append(["line", [(x - r, y + r), (x + r, y - r)], color, 1.5, "-"])
+    else:
+        out.append(["line", [(x - r, y), (x + r, y)], color, 1.5, "-"])
+        out.append(["line", [(x, y - r), (x, y + r)], color, 1.5, "-"])
+
+def _plt_pie(out, ax, item, left, top, width, height):
+    let cx = left + width / 2
+    let cy = top + height / 2
+    let r = min(width, height) * 0.4
+    let total = sum(item["y"])
+    let angle = item["start"]
+    for i, v in enumerate(item["y"]):
+        let sweep = 360 * v / total
+        let steps = int(sweep / 4) + 1
+        let points = [(cx, cy)]
+        for k in range(steps + 1):
+            let a = (angle + sweep * k / steps) * pi / 180
+            points.append((cx + r * cos(a), cy - r * sin(a)))
+        out.append(["poly", points, item["colors"][i], 1])
+        let middle = (angle + sweep / 2) * pi / 180
+        if (i < len(item["names"])):
+            out.append(["text", cx + r * 1.1 * cos(middle), cy - r * 1.1 * sin(middle) + 4, str(item["names"][i]), "#000000", "start" if cos(middle) >= 0 else "end", 12, 0])
+        if (item["pct"] != ""):
+            let digits = 1
+            let dot = item["pct"].find(".")
+            if (dot >= 0):
+                digits = int(item["pct"][dot + 1])
+            let share = round(100 * v / total, digits) if digits > 0 else int(round(100 * v / total))
+            out.append(["text", cx + r * 0.6 * cos(middle), cy - r * 0.6 * sin(middle) + 4, str(share) + "%", "#000000", "middle", 12, 0])
+        angle += sweep
+
+def _plt_draw(out, ax):
+    let W = _plt["w"]
+    let H = _plt["h"] - (24 if _plt["title"] != "" else 0)
+    let cw = W / ax["cols"]
+    let ch = H / ax["rows"]
+    let cx = ((ax["index"] - 1) % ax["cols"]) * cw
+    let cy = ((ax["index"] - 1) // ax["cols"]) * ch + (24 if _plt["title"] != "" else 0)
+    let single = ax["rows"] == 1 and ax["cols"] == 1
+    let pad_left = 72 if single else 52
+    let pad_bottom = 52 if single else 40
+    let pad_top = 36 if single else 26
+    let pad_right = 20 if single else 12
+    let images = [i for i in ax["items"] if i["kind"] == "image"]
+    if (len(images) > 0 and images[0]["bar"]):
+        pad_right += 60
+    let left = cx + pad_left
+    let top = cy + pad_top
+    let width = cw - pad_left - pad_right
+    let height = ch - pad_top - pad_bottom
+    if (ax["title"] != ""):
+        out.append(["text", left + width / 2, top - 10, ax["title"], "#000000", "middle", 15, 0])
+    let pies = [i for i in ax["items"] if i["kind"] == "pie"]
+    if (len(pies) > 0):
+        _plt_pie(out, ax, pies[0], left, top, width, height)
+        return
+    let xl, yl = _plt_bounds(ax)
+    let flip = len(images) > 0
+    let x_log = ax["xlog"]
+    let y_log = ax["ylog"]
+    let x0 = xl[0]
+    let y0 = yl[0]
+    let x_each = width / (xl[1] - xl[0])
+    let y_each = height / (yl[1] - yl[0])
+    let base = top if flip else top + height
+    let turn = 1 if flip else -1
+    let sx = lambda v: left + ((log10(v) if x_log else v) - x0) * x_each
+    let sy = lambda v: base + turn * ((log10(v) if y_log else v) - y0) * y_each
+    let xt = []
+    let yt = []
+    if (len(ax["xticks"]) > 0):
+        xt = [(p, n) for p, n in zip(ax["xticks"], ax["xnames"])]
+    elif (len(ax["cats"]) > 0 and len([i for i in ax["items"] if i["kind"] == "barh"]) == 0):
+        xt = [(i, n) for i, n in enumerate(ax["cats"])]
+    elif (ax["xlog"]):
+        xt = [(10 ** k, str(10 ** k)) for k in range(int(ceil(xl[0])), int(floor(xl[1])) + 1)]
+    else:
+        xt = _plt_ticks(xl[0], xl[1])
+    if (len(ax["yticks"]) > 0):
+        yt = [(p, n) for p, n in zip(ax["yticks"], ax["ynames"])]
+    elif (len(ax["cats"]) > 0 and len([i for i in ax["items"] if i["kind"] == "barh"]) > 0):
+        yt = [(i, n) for i, n in enumerate(ax["cats"])]
+    elif (ax["ylog"]):
+        yt = [(10 ** k, str(10 ** k)) for k in range(int(ceil(yl[0])), int(floor(yl[1])) + 1)]
+    else:
+        yt = _plt_ticks(yl[0], yl[1])
+    if (flip and len(ax["xticks"]) == 0):
+        let columns = len(images[0]["data"][0])
+        xt = [(i, str(i)) for i in range(0, columns, max(int(ceil(columns / 10)), 1))]
+    if (flip and len(ax["yticks"]) == 0):
+        let count = len(images[0]["data"])
+        yt = [(i, str(i)) for i in range(0, count, max(int(ceil(count / 10)), 1))]
+    for place, name in xt:
+        let px = sx(place)
+        if (px < left - 0.5 or px > left + width + 0.5):
+            continue
+        if (ax["grid"]):
+            out.append(["line", [(px, top), (px, top + height)], "#d0d0d0", 1, "-"])
+        out.append(["line", [(px, top + height), (px, top + height + 4)], "#000000", 1, "-"])
+        out.append(["text", px, top + height + 17, name, "#000000", "middle", 12, 0])
+    for place, name in yt:
+        let py = sy(place)
+        if (py < top - 0.5 or py > top + height + 0.5):
+            continue
+        if (ax["grid"]):
+            out.append(["line", [(left, py), (left + width, py)], "#d0d0d0", 1, "-"])
+        out.append(["line", [(left - 4, py), (left, py)], "#000000", 1, "-"])
+        out.append(["text", left - 7, py + 4, name, "#000000", "end", 12, 0])
+    for item in ax["items"]:
+        let kind = item["kind"]
+        if (kind == "line"):
+            let points = [(sx(x), sy(y)) for x, y in zip(item["x"], item["y"])]
+            if (item["style"] != "none" and len(points) > 1):
+                out.append(["line", points, item["color"], item["width"], item["style"]])
+            if (item["marker"] != ""):
+                for p in points:
+                    _plt_marker(out, item["marker"], p[0], p[1], item["size"], item["color"])
+        elif (kind == "scatter"):
+            for x, y in zip(item["x"], item["y"]):
+                _plt_marker(out, item["marker"], sx(x), sy(y), item["size"], item["color"])
+        elif (kind == "bar" or kind == "barh"):
+            for i in range(len(item["x"])):
+                let w = item["wide"][i] if is_list(item["wide"]) else item["wide"]
+                let color = item["colors"][i % len(item["colors"])]
+                let a = item["x"][i] - w / 2
+                let b = item["x"][i] + w / 2
+                let c = item["base"][i]
+                let d = c + item["y"][i]
+                if (kind == "bar"):
+                    out.append(["rect", sx(a), min(sy(c), sy(d)), sx(b) - sx(a), abs(sy(d) - sy(c)), color, 1])
+                else:
+                    out.append(["rect", min(sx(c), sx(d)), min(sy(a), sy(b)), abs(sx(d) - sx(c)), abs(sy(b) - sy(a)), color, 1])
+        elif (kind == "fill"):
+            let points = [(sx(x), sy(y)) for x, y in zip(item["x"], item["y"])]
+            let under = [(sx(x), sy(y)) for x, y in zip(item["x"], item["base"])]
+            out.append(["poly", points + under[::-1], item["color"], item["alpha"]])
+        elif (kind == "stem"):
+            for x, y in zip(item["x"], item["y"]):
+                out.append(["line", [(sx(x), sy(0)), (sx(x), sy(y))], item["color"], 1.5, "-"])
+                out.append(["dot", sx(x), sy(y), 3.5, item["color"]])
+        elif (kind == "error"):
+            for x, y, err in zip(item["x"], item["y"], item["err"]):
+                out.append(["line", [(sx(x), sy(y - err)), (sx(x), sy(y + err))], item["color"], 1.5, "-"])
+                for end in [y - err, y + err]:
+                    out.append(["line", [(sx(x) - 4, sy(end)), (sx(x) + 4, sy(end))], item["color"], 1.5, "-"])
+        elif (kind == "hline"):
+            out.append(["line", [(left, sy(item["at"])), (left + width, sy(item["at"]))], item["color"], 1.2, item["style"]])
+        elif (kind == "vline"):
+            out.append(["line", [(sx(item["at"]), top), (sx(item["at"]), top + height)], item["color"], 1.2, item["style"]])
+        elif (kind == "text"):
+            out.append(["text", sx(item["x"]), sy(item["y"]), item["text"], item["color"], "start", 12, 0])
+        elif (kind == "arrow"):
+            out.append(["line", [(sx(item["x"]), sy(item["y"])), (sx(item["tox"]), sy(item["toy"]))], item["color"], 1, "-"])
+            out.append(["dot", sx(item["tox"]), sy(item["toy"]), 3, item["color"]])
+        elif (kind == "box"):
+            for i, b in enumerate(item["boxes"]):
+                let mid = sx(i + 1)
+                let half = (sx(i + 1.25) - sx(i + 0.75)) / 2
+                out.append(["line", [(mid - half, sy(b["q1"])), (mid + half, sy(b["q1"])), (mid + half, sy(b["q3"])), (mid - half, sy(b["q3"])), (mid - half, sy(b["q1"]))], "#000000", 1.2, "-"])
+                out.append(["line", [(mid - half, sy(b["median"])), (mid + half, sy(b["median"]))], "#ff7f0e", 2, "-"])
+                for a, z in [(b["q1"], b["low"]), (b["q3"], b["high"])]:
+                    out.append(["line", [(mid, sy(a)), (mid, sy(z))], "#000000", 1.2, "-"])
+                    out.append(["line", [(mid - half / 2, sy(z)), (mid + half / 2, sy(z))], "#000000", 1.2, "-"])
+                for v in b["out"]:
+                    out.append(["dot", mid, sy(v), 3, "#000000"])
+        elif (kind == "image"):
+            let data = item["data"]
+            let low = min([min(r) for r in data])
+            let high = max([max(r) for r in data])
+            let span = high - low if high > low else 1
+            for r, row in enumerate(data):
+                for c, v in enumerate(row):
+                    out.append(["rect", sx(c - 0.5), sy(r - 0.5), sx(c + 0.5) - sx(c - 0.5), sy(r + 0.5) - sy(r - 0.5), _plt_shade(item["cmap"], (v - low) / span), 1])
+            if (item["bar"]):
+                let bx = left + width + 12
+                for k in range(40):
+                    out.append(["rect", bx, top + height - (k + 1) * height / 40, 14, height / 40 + 0.5, _plt_shade(item["cmap"], k / 39), 1])
+                out.append(["text", bx + 18, top + height, str(round(low, 2)), "#000000", "start", 12, 0])
+                out.append(["text", bx + 18, top + 10, str(round(high, 2)), "#000000", "start", 12, 0])
+    out.append(["line", [(left, top), (left + width, top), (left + width, top + height), (left, top + height), (left, top)], "#000000", 1, "-"])
+    if (ax["xlabel"] != ""):
+        out.append(["text", left + width / 2, top + height + 36, ax["xlabel"], "#000000", "middle", 13, 0])
+    if (ax["ylabel"] != ""):
+        out.append(["text", cx + 16, top + height / 2, ax["ylabel"], "#000000", "middle", 13, -90])
+    if (ax["legend"]):
+        let entries = [i for i in ax["items"] if "label" in i and i["label"] != ""]
+        if (len(entries) > 0):
+            let wide = 40 + 7.5 * max([len(str(i["label"])) for i in entries])
+            let tall = 8 + 18 * len(entries)
+            let lx = left + 8 if "left" in ax["where"] else left + width - wide - 8
+            let ly = top + height - tall - 8 if "lower" in ax["where"] else top + 8
+            out.append(["rect", lx, ly, wide, tall, "#ffffff", 0.85])
+            out.append(["line", [(lx, ly), (lx + wide, ly), (lx + wide, ly + tall), (lx, ly + tall), (lx, ly)], "#cccccc", 1, "-"])
+            for k, item in enumerate(entries):
+                let y = ly + 13 + 18 * k
+                if (item["kind"] == "line"):
+                    out.append(["line", [(lx + 6, y), (lx + 28, y)], item["color"], 2, item["style"] if item["style"] != "none" else "-"])
+                    if (item["marker"] != ""):
+                        _plt_marker(out, item["marker"], lx + 17, y, 6, item["color"])
+                elif (item["kind"] == "scatter"):
+                    _plt_marker(out, item["marker"], lx + 17, y, 7, item["color"])
+                else:
+                    out.append(["rect", lx + 6, y - 5, 22, 10, item["color"], 1])
+                out.append(["text", lx + 34, y + 4, str(item["label"]), "#000000", "start", 12, 0])
+
+def _plt_commands():
+    let out = []
+    let first = _plt_ax()
+    if (_plt["title"] != ""):
+        out.append(["text", _plt["w"] / 2, 18, _plt["title"], "#000000", "middle", 17, 0])
+    for ax in _plt["axes"]:
+        _plt_draw(out, ax)
+    return out
+
+# ---- output
+def _plt_n(v):
+    return str(round(v, 2))
+def _plt_safe(s):
+    return s.replace("&", "&amp;").replace("<", "&lt;").replace(">", "&gt;")
+def _plt_svg():
+    let w = str(_plt["w"])
+    let h = str(_plt["h"])
+    let parts = ["<svg xmlns='http://www.w3.org/2000/svg' width='" + w + "' height='" + h + "' viewBox='0 0 " + w + " " + h + "' font-family='sans-serif'>", "<rect width='" + w + "' height='" + h + "' fill='#ffffff'/>"]
+    let dashes = {"--": " stroke-dasharray='6,4'", ":": " stroke-dasharray='2,3'", "-.": " stroke-dasharray='8,3,2,3'"}
+    for c in _plt_commands():
+        let kind = c[0]
+        if (kind == "line"):
+            let points = " ".join([_plt_n(p[0]) + "," + _plt_n(p[1]) for p in c[1]])
+            parts.append("<polyline points='" + points + "' fill='none' stroke='" + c[2] + "' stroke-width='" + str(c[3]) + "'" + (dashes[c[4]] if c[4] in dashes else "") + "/>")
+        elif (kind == "rect"):
+            parts.append("<rect x='" + _plt_n(c[1]) + "' y='" + _plt_n(c[2]) + "' width='" + _plt_n(c[3]) + "' height='" + _plt_n(c[4]) + "' fill='" + c[5] + "' fill-opacity='" + str(c[6]) + "'/>")
+        elif (kind == "poly"):
+            let points = " ".join([_plt_n(p[0]) + "," + _plt_n(p[1]) for p in c[1]])
+            parts.append("<polygon points='" + points + "' fill='" + c[2] + "' fill-opacity='" + str(c[3]) + "'/>")
+        elif (kind == "dot"):
+            parts.append("<circle cx='" + _plt_n(c[1]) + "' cy='" + _plt_n(c[2]) + "' r='" + _plt_n(c[3]) + "' fill='" + c[4] + "'/>")
+        else:
+            let turn = ""
+            if (c[7] != 0):
+                turn = " transform='rotate(" + str(c[7]) + " " + _plt_n(c[1]) + " " + _plt_n(c[2]) + ")'"
+            parts.append("<text x='" + _plt_n(c[1]) + "' y='" + _plt_n(c[2]) + "' fill='" + c[4] + "' font-size='" + str(c[6]) + "' text-anchor='" + c[5] + "'" + turn + ">" + _plt_safe(c[3]) + "</text>")
+    parts.append("</svg>")
+    return "\n".join(parts)
+def savefig(path):
+    if (not path.lower().endswith(".svg")):
+        error("savefig writes SVG files: use a name ending in .svg")
+    writefile(path, _plt_svg())
+
+def _plt_fill(screen, points, color):
+    let ys = [p[1] for p in points]
+    let y = int(min(ys)) + 1
+    let end = max(ys)
+    while (y <= end):
+        let cuts = []
+        for i in range(len(points)):
+            let a = points[i - 1]
+            let b = points[i]
+            if ((a[1] <= y and b[1] > y) or (b[1] <= y and a[1] > y)):
+                cuts.append(a[0] + (y - a[1]) * (b[0] - a[0]) / (b[1] - a[1]))
+        cuts.sort()
+        for k in range(0, len(cuts) - 1, 2):
+            screen.line(cuts[k], y, cuts[k + 1], y, color)
+        y += 2
+def _plt_light(color, alpha):
+    if (alpha >= 0.8 or len(color) != 7):
+        return color
+    let out = []
+    for i in [1, 3, 5]:
+        let v = "0123456789abcdef".find(color[i].lower()) * 16 + "0123456789abcdef".find(color[i + 1].lower())
+        out.append(255 - (255 - v) * alpha)
+    return _plt_hex(out)
 def show():
-    return
+    let commands = _plt_commands()
+    let scale = min(1, 800 / max(_plt["w"], _plt["h"]))
+    let screen = _plt_screen(max(int(_plt["w"] * scale), 50), max(int(_plt["h"] * scale), 50))
+    screen.fill("#ffffff")
+    for c in commands:
+        let kind = c[0]
+        if (kind == "line"):
+            let p = c[1]
+            for i in range(1, len(p)):
+                screen.line(p[i - 1][0] * scale, p[i - 1][1] * scale, p[i][0] * scale, p[i][1] * scale, c[2])
+        elif (kind == "rect"):
+            screen.rect(c[1] * scale, c[2] * scale, c[3] * scale, c[4] * scale, _plt_light(c[5], c[6]))
+        elif (kind == "poly"):
+            _plt_fill(screen, [(q[0] * scale, q[1] * scale) for q in c[1]], _plt_light(c[2], c[3]))
+        elif (kind == "dot"):
+            screen.circle(c[1] * scale, c[2] * scale, max(c[3] * scale, 1), c[4])
+        else:
+            let x = c[1] * scale
+            let y = c[2] * scale
+            let guess = len(c[3]) * 9
+            if (c[7] != 0):
+                x = 4
+                y = 20
+            elif (c[5] == "middle"):
+                x -= guess / 2
+            elif (c[5] == "end"):
+                x -= guess
+            screen.text(max(x, 0), y, c[3], c[4])
+    clf()
 )PTN"},
     {"num", R"PTN(def zeros(n):
     let r = []
@@ -3410,6 +7023,72 @@ def is_prime(n):
     return True
 def average(a):
     return sum(a) / len(a)
+def degrees(x):
+    return x * 180 / pi
+def radians(x):
+    return x * pi / 180
+def atan2(y, x):
+    if (x > 0):
+        return atan(y / x)
+    if (x < 0):
+        return atan(y / x) + (pi if y >= 0 else -pi)
+    if (y > 0):
+        return pi / 2
+    if (y < 0):
+        return -pi / 2
+    return 0
+def hypot(x, y):
+    return sqrt(x * x + y * y)
+def dist(a, b):
+    let t = 0
+    for x, y in zip(a, b):
+        t += (x - y) ** 2
+    return sqrt(t)
+def cbrt(x):
+    if (x < 0):
+        return -((-x) ** (1 / 3))
+    return x ** (1 / 3)
+def sinh(x):
+    return (e ** x - e ** -x) / 2
+def cosh(x):
+    return (e ** x + e ** -x) / 2
+def tanh(x):
+    return sinh(x) / cosh(x)
+def trunc(x):
+    return int(x)
+def copysign(x, y):
+    return abs(x) if y >= 0 else -abs(x)
+def isqrt(n):
+    if (n < 0):
+        error("isqrt needs a number that is not negative")
+    let r = int(sqrt(n))
+    while (r * r > n):
+        r -= 1
+    while ((r + 1) * (r + 1) <= n):
+        r += 1
+    return r
+def prod(values):
+    let t = 1
+    for v in values:
+        t *= v
+    return t
+def comb(n, k):
+    if (k < 0 or k > n):
+        return 0
+    k = min(k, n - k)
+    let out = 1
+    for i in range(k):
+        out = out * (n - i) // (i + 1)
+    return out
+def perm(n, k):
+    if (k < 0 or k > n):
+        return 0
+    let out = 1
+    for i in range(k):
+        out *= n - i
+    return out
+def isclose(a, b, rel_tol=0.000000001, abs_tol=0.0):
+    return abs(a - b) <= max(rel_tol * max(abs(a), abs(b)), abs_tol)
 )PTN"},
     {"lists", R"PTN(def sorted(a):
     let r = a + []
@@ -3443,6 +7122,96 @@ def index_of(a, x):
         if (a[i] == x):
             return i
     return -1
+def chunk(a, size):
+    if (size < 1):
+        error("chunk size must be at least 1")
+    return [a[i:i + size] for i in range(0, len(a), size)]
+def flatten(a):
+    let out = []
+    for x in a:
+        if (is_list(x)):
+            out += flatten(x)
+        else:
+            out.append(x)
+    return out
+def accumulate(a):
+    let out = []
+    for x in a:
+        out.append(x if len(out) == 0 else out[-1] + x)
+    return out
+def pairwise(a):
+    return [(a[i], a[i + 1]) for i in range(len(a) - 1)]
+def product(a, b):
+    return [(x, y) for x in a for y in b]
+def _lists_pick(a, k, start, chosen, out):
+    if (len(chosen) == k):
+        out.append(chosen[:])
+        return
+    for i in range(start, len(a)):
+        chosen.append(a[i])
+        _lists_pick(a, k, i + 1, chosen, out)
+        chosen.pop()
+def combinations(a, k):
+    let out = []
+    _lists_pick(a, k, 0, [], out)
+    return out
+def _lists_order(a, k, used, chosen, out):
+    if (len(chosen) == k):
+        out.append(chosen[:])
+        return
+    for i in range(len(a)):
+        if (not used[i]):
+            used[i] = True
+            chosen.append(a[i])
+            _lists_order(a, k, used, chosen, out)
+            chosen.pop()
+            used[i] = False
+def permutations(a, k=-1):
+    if (k < 0):
+        k = len(a)
+    let out = []
+    if (k <= len(a)):
+        _lists_order(a, k, [False] * len(a), [], out)
+    return out
+def take(a, n):
+    return a[:n]
+def drop(a, n):
+    return a[n:]
+def rotate(a, n):
+    if (len(a) == 0):
+        return []
+    let k = n % len(a)
+    return a[k:] + a[:k]
+def union(a, b):
+    return unique(a + b)
+def intersection(a, b):
+    return [x for x in unique(a) if x in b]
+def difference(a, b):
+    return [x for x in unique(a) if x not in b]
+def most_common(a, n=-1):
+    let found = [(x, a.count(x)) for x in unique(a)]
+    found.sort(key=lambda p: p[1], reverse=True)
+    return found if n < 0 else found[:n]
+def group_by(a, f):
+    let out = {}
+    for x in a:
+        let k = f(x)
+        if (k not in out):
+            out[k] = []
+        out[k].append(x)
+    return out
+def binary_search(a, x):
+    let low = 0
+    let high = len(a) - 1
+    while (low <= high):
+        let middle = (low + high) // 2
+        if (a[middle] == x):
+            return middle
+        if (a[middle] < x):
+            low = middle + 1
+        else:
+            high = middle - 1
+    return -1
 )PTN"},
     {"random", R"PTN(def randint(a, b):
     return a + int(random() * (b - a + 1))
@@ -3454,6 +7223,28 @@ def shuffle(a):
         let t = a[i]
         a[i] = a[j]
         a[j] = t
+def uniform(a, b):
+    return a + (b - a) * random()
+def randrange(start, stop="_none", step=1):
+    if (str(stop) == "_none"):
+        stop = start
+        start = 0
+    let values = ceil((stop - start) / step)
+    if (values <= 0):
+        error("randrange has no values to choose from")
+    return start + step * int(random() * values)
+def sample(a, k):
+    if (k < 0 or k > len(a)):
+        error("sample is larger than the list")
+    let pool = [x for x in a]
+    for i in range(k):
+        let j = i + int(random() * (len(pool) - i))
+        pool[i], pool[j] = pool[j], pool[i]
+    return pool[:k]
+def choices(a, k=1):
+    return [choice(a) for i in range(k)]
+def gauss(mu=0, sigma=1):
+    return mu + sigma * sqrt(-2 * log(1 - random())) * cos(2 * pi * random())
 )PTN"},
     {"text", R"PTN(def join(items, sep):
     let r = ""
@@ -3474,13 +7265,52 @@ def starts_with(s, p):
         if (s[i] != p[i]):
             return False
     return True
+def ends_with(s, part):
+    return s.endswith(part)
+def capitalize(s):
+    return s[:1].upper() + s[1:].lower()
+def capwords(s):
+    return " ".join([capitalize(w) for w in s.split(" ") if w != ""])
+def swapcase(s):
+    let out = ""
+    for c in s:
+        out += c.lower() if c == c.upper() else c.upper()
+    return out
+def ljust(s, width, fill=" "):
+    return s + fill * (width - len(s))
+def rjust(s, width, fill=" "):
+    return fill * (width - len(s)) + s
+def center(s, width, fill=" "):
+    let extra = max(width - len(s), 0)
+    let left = extra // 2 + (extra % 2) * (width % 2)
+    return fill * left + s + fill * (extra - left)
+def zfill(s, width):
+    if (s.startswith("-") or s.startswith("+")):
+        return s[0] + "0" * (width - len(s)) + s[1:]
+    return "0" * (width - len(s)) + s
+def reverse_text(s):
+    return s[::-1]
+def is_palindrome(s):
+    return s == s[::-1]
+def words(s):
+    return [w for w in s.replace("\n", " ").replace("\t", " ").split(" ") if w != ""]
+def lines(s):
+    let out = s.split("\n")
+    if (len(out) > 0 and out[-1] == ""):
+        out.pop()
+    return out
+def word_count(s):
+    let out = {}
+    for w in words(s):
+        out[w] = (out[w] if w in out else 0) + 1
+    return out
 )PTN"}};
 
 set<string> imported;                  // الملفات المستوردة سابقا
 
 void importModule(const string& name) {
     if (imported.count(name)) return;
-    if ((name == "time" || name == "json" || name == "sound" || name == "requests" || name == "opencv") && !ifstream(name + ".ptn")) {
+    if ((name == "time" || name == "json" || name == "sound" || name == "requests" || name == "opencv" || name == "os" || name == "re") && !ifstream(name + ".ptn")) {
         nativeModules.insert(name);
         return;
     }
@@ -3569,13 +7399,13 @@ Signal execute(const S& s) {
     } else if (k == "raise") {
         if (!s->value) {
             if (errors.empty()) throw runtime_error("raise needs a message");
-            throw runtime_error(errors.back());
+            throw UserError(errors.back());
         }
         E what = s->value;                   // raise ValueError("...") مقبولة أيضا
         if (what->kind == "call" && what->kids.size() == 1 && !functions.count(what->text) && !classes.count(what->text) &&
             (what->text == "Exception" || (what->text.size() > 5 && what->text.compare(what->text.size() - 5, 5, "Error") == 0)))
             what = what->kids[0];
-        throw runtime_error(evaluate(what).show());
+        throw UserError(evaluate(what).show());
     } else if (k == "with") {
         Value f = evaluate(s->value);
         if (!f.file) throw runtime_error("with needs open(...)");
@@ -3647,7 +7477,7 @@ Signal execute(const S& s) {
             try {
                 return run(s->body);
             } catch (const exception& e) {
-                message = e.what();
+                message = messageOf(e);
             }
             unwind();
             bool existed = !s->name.empty() && scopes.back().count(s->name);
@@ -3771,10 +7601,17 @@ void execute(const vector<Line>& lines) {
     try {
         run(parseProgram(lines));
     } catch (const exception& e) {
-        cout << "Error on line " << currentLine
-             << (currentModule.empty() ? "" : " of " + currentModule + ".ptn") << ": " << e.what() << "\n"
-             << "    > " << currentText << "\n"
-             << "Hint: " << hint(e.what()) << endl;
+        string message = messageOf(e);
+        if (arabic())
+            cout << "خطأ في السطر " << currentLine
+                 << (currentModule.empty() ? "" : " من الملف " + currentModule + ".ptn") << ": " << message << "\n"
+                 << "    > " << currentText << "\n"
+                 << "تلميح: " << arabicHint(message) << endl;
+        else
+            cout << "Error on line " << currentLine
+                 << (currentModule.empty() ? "" : " of " + currentModule + ".ptn") << ": " << message << "\n"
+                 << "    > " << currentText << "\n"
+                 << "Hint: " << hint(message) << endl;
         scopes.resize(1);
         superClass.clear();
     }
@@ -3796,17 +7633,17 @@ int main(int argc, char* argv[]) {
     }
     if (argc > 2 && string(argv[1]) == "-i") {     // نفذ الملف ثم ابق في الوضع التفاعلي
         ifstream file(argv[2]);
-        if (!file) cout << "Error: cannot open file" << endl;
+        if (!file) cout << (arabic() ? "خطأ: تعذر فتح الملف" : "Error: cannot open file") << endl;
         else execute(loadLines(file, ""));
         argc = 1;
     }
     if (argc > 2 && string(argv[1]) == "-i") {
         ifstream file(argv[2]);
         if (file) execute(loadLines(file, ""));
-        else cout << "Error: cannot open file" << endl;
+        else cout << (arabic() ? "خطأ: تعذر فتح الملف" : "Error: cannot open file") << endl;
     } else if (argc > 1) {                 // تشغيل ملف .ptn
         ifstream file(argv[1]);
-        if (!file) { cout << "Error: cannot open file" << endl; return 1; }
+        if (!file) { cout << (arabic() ? "خطأ: تعذر فتح الملف" : "Error: cannot open file") << endl; return 1; }
         vector<Line> lines;
         lines = loadLines(file, "");
         execute(lines);
