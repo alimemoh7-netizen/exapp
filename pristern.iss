@@ -56,14 +56,14 @@ Filename: "{app}\PristernIDLE.exe"; Description: "{cm:LaunchProgram,PristernIDLE
 // إضافة مجلد البرنامج إلى PATH المستخدم، وإزالته عند الحذف
 procedure ChangePath(Add: Boolean);
 var
-  Paths, Entry, Rest, Item, Result: String;
+  Paths, Entry, Rest, Item, Joined: String;
   P: Integer;
 begin
   Entry := ExpandConstant('{app}');
   if not RegQueryStringValue(HKEY_CURRENT_USER, 'Environment', 'Path', Paths) then
     Paths := '';
   Rest := Paths;
-  Result := '';
+  Joined := '';
   while Rest <> '' do
   begin
     P := Pos(';', Rest);
@@ -79,18 +79,18 @@ begin
     end;
     if (Item <> '') and (CompareText(Item, Entry) <> 0) then
     begin
-      if Result <> '' then
-        Result := Result + ';';
-      Result := Result + Item;
+      if Joined <> '' then
+        Joined := Joined + ';';
+      Joined := Joined + Item;
     end;
   end;
   if Add then
   begin
-    if Result <> '' then
-      Result := Result + ';';
-    Result := Result + Entry;
+    if Joined <> '' then
+      Joined := Joined + ';';
+    Joined := Joined + Entry;
   end;
-  RegWriteExpandStringValue(HKEY_CURRENT_USER, 'Environment', 'Path', Result);
+  RegWriteExpandStringValue(HKEY_CURRENT_USER, 'Environment', 'Path', Joined);
 end;
 
 procedure CurStepChanged(CurStep: TSetupStep);
