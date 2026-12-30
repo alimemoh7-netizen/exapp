@@ -5,6 +5,11 @@ jobs:
     runs-on: windows-latest
     steps:
       - uses: actions/checkout@v4
+      - name: Unpack libraries
+        shell: pwsh
+        run: |
+          if (Test-Path libs.zip) { Expand-Archive libs.zip -DestinationPath libs -Force }
+          if (-not (Test-Path libs\numpy.ptn)) { Write-Error "libs.zip is missing"; exit 1 }
       - name: Build interpreter
         shell: pwsh
         run: |
@@ -27,12 +32,48 @@ jobs:
           if (Test-Path pristern.ico) { $icon = @("/win32icon:pristern.ico") }
           & $csc @icon /nologo /codepage:65001 /target:winexe /out:PristernIDLE.exe "/resource:pristern.exe,pristern.exe" PristernIDLE.cs
           if ($LASTEXITCODE -ne 0) { exit 1 }
+      - name: Build window app runner
+        shell: pwsh
+        continue-on-error: true
+        run: |
+          if (-not (Test-Path PristernApp.cs)) { Write-Warning "PristernApp.cs is missing"; exit 0 }
+          $csc = "$env:WINDIR\Microsoft.NET\Framework64\v4.0.30319\csc.exe"
+          $icon = @()
+          if (Test-Path pristern.ico) { $icon = @("/win32icon:pristern.ico") }
+          & $csc @icon /nologo /codepage:65001 /target:winexe /main:AppRunner /out:PristernApp.exe "/resource:pristern.exe,pristern.exe" PristernApp.cs PristernIDLE.cs
+          if ($LASTEXITCODE -ne 0) { exit 1 }
+      - name: Test build command
+        shell: pwsh
+        run: |
+          'ptprint(6 * 7)' | Set-Content -Encoding utf8 build_test.ptn
+          .\pristern.exe build build_test.ptn -o build_test.exe
+          if ($LASTEXITCODE -ne 0) { exit 1 }
+          $out = .\build_test.exe
+          if ($out -notcontains '42') { Write-Error "the built program printed: $out"; exit 1 }
+      - name: Test libraries
+        shell: pwsh
+        run: |
+          'import numpy', 'ptprint(np_sum([1, 2, 3]))' | Set-Content -Encoding utf8 lib_test.ptn
+          $out = .\pristern.exe lib_test.ptn
+          if ($out -notcontains '6') { Write-Error "library test printed: $out"; exit 1 }
+          .\pristern.exe list
+          if ($LASTEXITCODE -ne 0) { exit 1 }
+      - name: Build app.ptn as a program
+        shell: pwsh
+        run: |
+          if (Test-Path app.ptn) {
+            .\pristern.exe build app.ptn -o app.exe
+            if ($LASTEXITCODE -ne 0) { exit 1 }
+          }
       - uses: actions/upload-artifact@v4
         with:
           name: Pristern-exe
           path: |
             PristernIDLE.exe
             pristern.exe
+            libs/
+            PristernApp.exe
+            app.exe
             register_ptn.bat
             unregister_ptn.bat
       - name: Build installer
