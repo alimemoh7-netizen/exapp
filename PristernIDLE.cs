@@ -158,6 +158,7 @@ class Shell : Form, IThemed
     GuiHost gui;
     StringBuilder command;           // أمر رسم لم يكتمل سطره بعد
     int inputStart, historyAt;
+    bool painting;                   // يمنع إعادة التلوين أثناء التلوين
     string interpreter;
 
     public Shell()
@@ -195,6 +196,7 @@ class Shell : Form, IThemed
 
         box.KeyDown += OnKeyDown;
         box.KeyPress += delegate { KeepCaretInInput(); };
+        box.TextChanged += delegate { PaintInput(); };
         timer.Interval = 50;
         timer.Tick += delegate { Flush(); };
         timer.Start();
@@ -274,6 +276,7 @@ class Shell : Form, IThemed
             info.RedirectStandardInput = true;
             info.RedirectStandardOutput = true;
             info.EnvironmentVariables["PRISTERN_GUI"] = "1";
+            info.EnvironmentVariables["PRISTERN_LIBS"] = Path.Combine(Path.GetDirectoryName(Application.ExecutablePath), "libs");
             info.StandardOutputEncoding = Encoding.UTF8;
             Process started = Process.Start(info);
             process = started;
@@ -337,17 +340,92 @@ class Shell : Form, IThemed
     }
 
     // يضيف ناتج البرنامج قبل ما يكتبه المستخدم الآن
+    void Paint(int at, int length, Color color)
+    {
+        if (length <= 0) return;
+        box.Select(at, length);
+        box.SelectionColor = color;
+    }
+
+    void PaintCode(int at, string code)
+    {
+        Paint(at, code.Length, Theme.Fore);
+        foreach (Match m in Editor.tokens.Matches(code))
+            Paint(at + m.Index, m.Length, Editor.TokenColor(m));
+    }
+
+    // يلون الأسطر من from إلى to: علامة الإدخال ثم الناتج أو الخطأ
+    void PaintLines(int from, int to, bool typedCode)
+    {
+        Color output = Theme.Dark ? Color.LightSkyBlue : Color.Blue;
+        Color error = Theme.Dark ? Color.Tomato : Color.Red;
+        Color prompt = Theme.Dark ? Color.Orange : Color.Chocolate;
+        string text = box.Text;
+        to = Math.Min(to, text.Length);
+        int at = from <= 0 || text.Length == 0 ? 0 : text.LastIndexOf('\n', Math.Min(from, text.Length) - 1) + 1;
+        if (to - at > 20000)
+        {
+            Paint(at, to - at, output);
+            return;
+        }
+        while (at < to)
+        {
+            int end = text.IndexOf('\n', at);
+            if (end < 0 || end > to) end = to;
+            string line = text.Substring(at, end - at);
+            int skip = 0;
+            while (line.Length >= skip + 4 &&
+                   (string.CompareOrdinal(line, skip, ">>> ", 0, 4) == 0 || string.CompareOrdinal(line, skip, "... ", 0, 4) == 0))
+                skip += 4;
+            Paint(at, skip, prompt);
+            string rest = line.Substring(skip);
+            if (rest.StartsWith("خطأ", StringComparison.Ordinal) || rest.StartsWith("Error", StringComparison.Ordinal) ||
+                rest.StartsWith("    > ", StringComparison.Ordinal) || rest.StartsWith("تلميح", StringComparison.Ordinal) ||
+                rest.StartsWith("Hint:", StringComparison.Ordinal) || rest.StartsWith("Cannot start", StringComparison.Ordinal))
+                Paint(at + skip, rest.Length, error);
+            else if (rest.StartsWith("=====", StringComparison.Ordinal))
+                Paint(at + skip, rest.Length, Color.Gray);
+            else if (typedCode && skip > 0)
+                PaintCode(at + skip, rest);
+            else
+                Paint(at + skip, rest.Length, output);
+            at = end + 1;
+        }
+    }
+
+    // تلوين ما يكتبه المستخدم الآن
+    void PaintInput()
+    {
+        if (painting || inputStart > box.TextLength) return;
+        painting = true;
+        int start = box.SelectionStart, length = box.SelectionLength;
+        Editor.SendMessage(box.Handle, 0x0B, IntPtr.Zero, IntPtr.Zero);   // إيقاف الرسم
+        PaintCode(inputStart, box.Text.Substring(inputStart));
+        box.Select(start, length);
+        if (length == 0 && start == inputStart) box.SelectionColor = Theme.Fore;
+        Editor.SendMessage(box.Handle, 0x0B, new IntPtr(1), IntPtr.Zero);
+        box.Invalidate();
+        painting = false;
+    }
+
     void Append(string text)
     {
+        painting = true;
         string typed = box.Text.Substring(Math.Min(inputStart, box.TextLength));
         if (box.TextLength > 200000) box.Text = box.Text.Substring(box.TextLength - 50000);
         box.Select(box.TextLength - Math.Min(typed.Length, box.TextLength), typed.Length);
         box.SelectedText = "";
+        int from = box.TextLength;
         box.AppendText(text);
+        PaintLines(from, box.TextLength, false);
         inputStart = box.TextLength;
-        box.AppendText(typed);
         box.Select(box.TextLength, 0);
+        box.AppendText(typed);
+        PaintCode(inputStart, typed);
+        box.Select(box.TextLength, 0);
+        box.SelectionColor = Theme.Fore;
         box.ScrollToCaret();
+        painting = false;
     }
 
     void KeepCaretInInput()
@@ -414,10 +492,15 @@ class Shell : Form, IThemed
         box.Font = Theme.Font;
         box.BackColor = Theme.Back;
         box.ForeColor = Theme.Fore;
+        painting = true;
         int at = box.SelectionStart;
         box.SelectAll();
         box.SelectionColor = Theme.Fore;
+        int typedFrom = Math.Min(inputStart, box.TextLength);
+        PaintLines(0, typedFrom, true);
+        PaintCode(typedFrom, box.Text.Substring(typedFrom));
         box.Select(at, 0);
+        painting = false;
     }
 
     // لصق عدة أسطر: كل سطر يرسل كأنه كتب وضغط Enter
@@ -457,12 +540,12 @@ class Shell : Form, IThemed
 class Editor : Form, IThemed
 {
     [DllImport("user32.dll")] static extern IntPtr SendMessage(IntPtr window, int message, IntPtr w, ref Point point);
-    [DllImport("user32.dll")] static extern IntPtr SendMessage(IntPtr window, int message, IntPtr w, IntPtr l);
+    [DllImport("user32.dll")] internal static extern IntPtr SendMessage(IntPtr window, int message, IntPtr w, IntPtr l);
 
-    static readonly Regex tokens = new Regex(
-        "(?<com>#[^\n]*)|(?<str>f?\"[^\"\n]*\"?|f?'[^'\n]*'?)|" +
+    public static readonly Regex tokens = new Regex(
+        "(?<com>#[^\n]*)|(?<str>f?\"(?:\\\\.|[^\"\\\\\n])*\"?|f?'(?:\\\\.|[^'\\\\\n])*'?)|" +
         "(?<key>\\b(let|if|elif|else|while|for|break|continue|def|return|class|import|in|not|and|or|try|except|finally|raise|global|lambda|with|as|True|False|self|super)\\b)|" +
-        "(?<fn>\\b(ptprint|input|len|int|float|str|abs|round|min|max|sum|sqrt|readfile|writefile|readlines)\\b)");
+        "(?<fn>\\b(ptprint|input|len|int|float|str|bool|abs|round|min|max|sum|sqrt|readfile|writefile|readlines)\\b)");
 
     readonly Shell shell;
     readonly RichTextBox box = Program.Box();
@@ -737,6 +820,14 @@ class Editor : Form, IThemed
         list.Show(box, new Point(caret.X, caret.Y + box.Font.Height));
     }
 
+    public static Color TokenColor(Match m)
+    {
+        return m.Groups["com"].Success ? (Theme.Dark ? Color.Salmon : Color.Firebrick)
+            : m.Groups["str"].Success ? (Theme.Dark ? Color.LightGreen : Color.Green)
+            : m.Groups["key"].Success ? (Theme.Dark ? Color.Orange : Color.DarkOrange)
+            : (Theme.Dark ? Color.Plum : Color.Purple);
+    }
+
     // تلوين الكود دون تحريك المؤشر أو الشاشة
     void Highlight()
     {
@@ -750,10 +841,7 @@ class Editor : Form, IThemed
         foreach (Match m in tokens.Matches(box.Text))
         {
             box.Select(m.Index, m.Length);
-            box.SelectionColor = m.Groups["com"].Success ? (Theme.Dark ? Color.Salmon : Color.Firebrick)
-                : m.Groups["str"].Success ? (Theme.Dark ? Color.LightGreen : Color.Green)
-                : m.Groups["key"].Success ? (Theme.Dark ? Color.Orange : Color.DarkOrange)
-                : (Theme.Dark ? Color.Plum : Color.Purple);
+            box.SelectionColor = TokenColor(m);
         }
         box.Select(start, length);
         SendMessage(box.Handle, 0x4DE, IntPtr.Zero, ref scroll);   // EM_SETSCROLLPOS

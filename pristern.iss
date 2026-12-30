@@ -35,6 +35,8 @@ Name: "associate"; Description: "Open .ptn files with PristernIDLE"
 [Files]
 Source: "pristern.exe"; DestDir: "{app}"; Flags: ignoreversion
 Source: "PristernIDLE.exe"; DestDir: "{app}"; Flags: ignoreversion
+Source: "PristernApp.exe"; DestDir: "{app}"; Flags: ignoreversion skipifsourcedoesntexist
+Source: "libs\*.ptn"; DestDir: "{app}\libs"; Flags: ignoreversion
 Source: "GUIDE.md"; DestDir: "{app}"; Flags: ignoreversion skipifsourcedoesntexist
 Source: "examples\*.ptn"; DestDir: "{app}\examples"; Flags: ignoreversion skipifsourcedoesntexist
 

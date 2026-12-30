@@ -7,10 +7,123 @@ Pristern («النجم الأول») لغة تعليمية صغيرة بأسلو
 ## التثبيت على Windows
 شغّل `PristernSetup.exe`. يثبّت المفسر وPristernIDLE للمستخدم الحالي دون صلاحيات المدير، ويضيف `pristern` إلى PATH، ويربط ملفات `.ptn`. للحذف: من «التطبيقات المثبتة» في إعدادات Windows.
 
+## صنع تطبيقاتك
+
+### ملف EXE لـ Windows
+```
+pristern build game.ptn                  # ينتج game.exe
+pristern build game.ptn -o MyGame.exe
+```
+
+- يعمل الملف الناتج على أي Windows دون تثبيت اللغة، ومعه الوحدات التي تستوردها.
+- برامج الواجهات (`tkinter game turtle pyqt kivy`) تبنى نوافذ تلقائيًا، وتحتاج `PristernApp.exe` بجانب `pristern.exe`.
+- ملفات البيانات التي يقرؤها برنامجك لا تدمج، فانسخها بجانب الملف الناتج.
+- الكود يبقى مقروءًا داخل ملف EXE، فلا تضع فيه كلمات سر.
+
+### ملف APK لـ Android
+يبنى على GitHub لا على جهازك. ضع برنامجك باسم `app.ptn` في مستودع فيه `Pristern_android.zip` و`build.yml`، واكتب في أوله:
+
+```
+# app-name: My Game
+# app-id: com.yourname.mygame
+```
+
+ولأيقونة خاصة أضف `icon.png`. نزّل **Pristern-apk** من Actions بعد البناء.
+
+## المكتبات ومدير الحزم
+
+المكتبات ملفات `.ptn` منفصلة. يأتي بها المثبّت فتعمل دون إنترنت.
+
+```
+pristern list                 # المكتبات الموجودة
+pristern install pandas       # تنزيل مكتبة وما تحتاج إليه
+pristern update               # تحديث الكل
+pristern remove pandas        # حذف النسخة المنزلة
+```
+
+تنزل من مستودع `alimemoh7-netizen/pristern-libs` على GitHub إلى `%LOCALAPPDATA%\Pristern\libs`. ترتيب البحث: مجلد برنامجك، ثم `pristern_libs`، ثم المنزلة، ثم المرفقة مع اللغة. لمستودع آخر: `set PRISTERN_REPO=...`.
+
+المتصفح وAndroid يبقيان بمكتباتهما المدمجة، ولا يعمل فيهما `install`. أما VS Code فيستعمل مكتبات اللغة المثبتة.
+
+### مكتبات إضافية
+
+| المكتبة | أهم ما فيها |
+|---|---|
+| collections | `Counter deque Stack Queue DefaultDict` |
+| heapq / bisect | `heappush heappop heapify` / `bisect_left insort` |
+| itertools / functools | `chain groupby zip_longest` / `reduce partial1 Memo` |
+| copy | `copy deepcopy` |
+| string / textwrap | `ascii_letters substitute` / `wrap fill dedent shorten` |
+| fractions | `Fraction(1, 2).add(Fraction(1, 3)).text()` |
+| calendar / colorsys | `month isleap cal_weekday` / `rgb_to_hsv` |
+| html / urllib | `escape unescape` / `urlparse parse_qs` |
+| logging | `basicConfig log_info log_error` |
+| unittest | `test assert_equal summary` |
+| uuid / pprint | `uuid4` / `pprint` |
+
+## توسعات البيانات والرسم والواجهات
+
+```ptn
+import matplotlib
+let fig, axes = subplots(1, 2)
+axes[0].plot([1, 2, 3], [1, 4, 9])
+axes[1].bar(["a", "b"], [3, 5])
+axes[1].set_title("bars")
+fig.savefig("two.svg")
+```
+
+- `csv`: `csv_dicts write_csv write_dicts`. و`database`: `db_update db_get db_count db_sort db_where`.
+- `matplotlib`: `subplots` و`hlines vlines stackplot`.
+
+`tkwidgets` (عناصر إضافية) و`gamekit` (كائنات وتصادم وأزرار للعبة):
+
+```ptn
+import tkwidgets
+let w = Window("settings")
+let sound_on = Checkbutton(w, "sound")
+let level = Spinbox(w, 1, 10)
+let color = RadioGroup(w, ["red", "blue"])
+```
+
+العناصر مبنية من الأزرار والنصوص، فشكلها ليس كعناصر Windows الأصلية.
+
+## عناصر pyqt و kivy الإضافية
+
+كل عنصر يضاف عبر خاصية `widget`.
+
+```ptn
+import qtwidgets
+let app = QApplication([])
+let win = QWidget()
+let layout = QVBoxLayout()
+let news = QCheckBox("news")
+let level = QSlider(0, 100, 10)
+layout.addWidget(news.widget)
+layout.addWidget(level.widget)
+win.setLayout(layout)
+win.show()
+app.exec()
+```
+
+```ptn
+import kivywidgets
+let root = BoxLayout("vertical")
+let sound_on = Switch()
+let volume = Slider(0, 10, 5)
+root.add_widget(sound_on.widget)
+root.add_widget(volume.widget)
+App().run(root)
+```
+
+- `qtwidgets`: `QCheckBox QComboBox QRadioGroup QSpinBox QSlider QProgressBar QListWidget QGridLayout QMessageBox`.
+- `kivywidgets`: `CheckBox Switch ToggleButton Spinner Slider ProgressBar ListView GridLayout Popup`.
+- للربط: `x.connect(f)` في qt، و`x.bind(f)` في kivy.
+- العناصر مبنية من الأزرار والنصوص، فشكلها ليس كالمكتبات الأصلية.
+
 ## التشغيل
 - الكمبيوتر: `pristern.exe file.ptn`، أو `pristern.exe -c "ptprint(1)"`، أو `-i` للوضع التفاعلي، أو `--version`.
 - النوافذ: افتح الملف في PristernIDLE واضغط F5.
-- المتصفح: `pristern.html`. وفي VS Code: ثبّت `pristern.vsix` واضغط F5.
+- المتصفح: `pristern.html`. وفي VS Code: ثبّت `pristern.vsix` واضغط F5. الإضافة تتطلب أن تكون اللغة مثبتة على الجهاز (تجدها في PATH أو مجلد المثبّت، أو حدد `pristern.interpreterPath`)، ودونها لا تشغّل ولا تكشف الأخطاء، ويبقى التلوين فقط. التشغيل (F5) يكون دائمًا باللغة المثبتة: البرامج النصية في الطرفية، وبرامج النوافذ عبر `PristernApp.exe`. ورسائل الخطأ في الطرفية بالإنجليزية.
 
 ## الأساسيات
 `let` تعرّف متغيرًا جديدًا، والتغيير بعدها دون `let`. التعليق يبدأ بـ `#`، والكتل بالمسافات البادئة.
@@ -188,6 +301,13 @@ ptprint(total)
 - الأعداد الصحيحة حدها 9000000000000000000 في كل النسخ.
 - المتصفح وVS Code يوقفان البرنامج بعد 200000 خطوة.
 
+## الصدق والمقارنة والتنسيق (مثل Python)
+- القيمة الفارغة خطأ: `0` و`""` و`[]` و`{}` و`none`. و`and`/`or` تعيدان القيمة نفسها: `name or "guest"`.
+- `==` و`!=` بين نوعين مختلفين تعطيان `False`/`True`. و`<` `>` تقارن القوائم والصفوف عنصرًا عنصرًا.
+- داخل النص: `\n \t \r \\ \" \'`. والأعداد بصيغة `1e3`.
+- `bool()` و`max`/`min` للنصوص والقوائم، و`ptprint` تعمل داخل `lambda`.
+- تنسيق f-string: `{x:8.2f}` `{n:,}` `{n:05}` `{name:<10}` `{p:.1%}`.
+
 ## تغيير مقطع وتكرار
 
 ```ptn
@@ -262,7 +382,7 @@ let added = sql(db, "INSERT INTO s VALUES (?, ?)", ["Ali", 20])
 ptprint(sql(db, "SELECT name FROM s WHERE age > 18 ORDER BY age DESC LIMIT 5"))
 ```
 
-ليست SQLite الحقيقية، والبيانات تحفظ في ملف JSON. المدعوم: `CREATE TABLE` و`DROP TABLE` و`INSERT` و`SELECT` (مع `COUNT(*)`) و`UPDATE` و`DELETE` مع `WHERE` و`AND` و`OR`. لا توجد `JOIN` ولا أقواس في الشرط ولا قيود على الأعمدة.
+ليست SQLite الحقيقية، والبيانات تحفظ في ملف JSON. ويدعم أيضًا `JOIN` و`LEFT JOIN` والأقواس و`NOT LIKE IN BETWEEN IS NULL` و`DISTINCT` و`GROUP BY` و`SUM AVG MIN MAX` و`OFFSET`. المدعوم: `CREATE TABLE` و`DROP TABLE` و`INSERT` و`SELECT` (مع `COUNT(*)`) و`UPDATE` و`DELETE` مع `WHERE` و`AND` و`OR`. لا توجد `HAVING` ولا استعلامات فرعية ولا قيود على الأعمدة.
 
 ## إرسال البيانات
 `http_post(url, text)` من مكتبة `requests`، على الكمبيوتر فقط.
